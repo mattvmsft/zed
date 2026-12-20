@@ -343,21 +343,23 @@ impl JjPanel {
             .map(|id| format!("{JJ_PANEL_KEY}-{id:?}"))
     }
 
+    /// Deferred because the dock calls `set_active`/`set_position` while the workspace is being
+    /// updated, and reading the workspace then would panic.
     fn serialize(&mut self, cx: &mut Context<Self>) {
-        let Some(serialization_key) = self
-            .workspace
-            .read_with(cx, |workspace, _| Self::serialization_key(workspace))
-            .ok()
-            .flatten()
-        else {
-            return;
-        };
         let serialized = SerializedJjPanel {
             active: self.active.then_some(true),
             dock: Some(self.position.into()),
         };
+        let workspace = self.workspace.clone();
         let kvp = KeyValueStore::global(cx);
-        self.serialization_task = cx.background_spawn(async move {
+        self.serialization_task = cx.spawn(async move |_, cx| {
+            let Some(serialization_key) = workspace
+                .read_with(cx, |workspace, _| Self::serialization_key(workspace))
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
             async move {
                 kvp.write_kvp(serialization_key, serde_json::to_string(&serialized)?)
                     .await?;
