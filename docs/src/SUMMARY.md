@@ -27,6 +27,7 @@
   - [Debugger](./debugger.md)
   - [REPL](./repl.md)
 - [Git](./git.md)
+- [Jujutsu Panel](./jujutsu.md)
 - [Modelines](./modelines.md)
 
 # Collaboration

@@ -1,0 +1,900 @@
+//! Invocation of the `jj` CLI and parsing of its structured template output.
+//!
+//! Every query uses a custom template whose fields are delimited by ASCII control characters, so
+//! descriptions, author names and paths never need to be re-parsed from human-oriented output.
+
+use anyhow::{Context as _, Result, bail};
+use std::path::Path;
+use util::command::Stdio;
+
+const FIELD_SEPARATOR: char = '\u{1f}';
+const LIST_SEPARATOR: char = '\u{1c}';
+const FLAG_SEPARATOR: char = '\u{1a}';
+const HEADER_MARKER: char = '\u{1e}';
+const DESCRIPTION_MARKER: char = '\u{1d}';
+const ENTRY_SEPARATOR: char = '\u{1e}';
+const SECTION_SEPARATOR: char = '\u{1d}';
+
+/// An editor command that cannot exist, so a command that unexpectedly wants to open an editor
+/// fails immediately instead of blocking forever on a hidden process.
+const NO_EDITOR: &str = "ui.editor=zed-jj-panel-no-editor";
+
+pub const LOG_TEMPLATE: &str = concat!(
+    r#""\x1e" ++ change_id"#,
+    r#" ++ "\x1f" ++ change_id.shortest(8).prefix()"#,
+    r#" ++ "\x1f" ++ change_id.shortest(8).rest()"#,
+    r#" ++ "\x1f" ++ commit_id"#,
+    r#" ++ "\x1f" ++ commit_id.shortest(8).prefix()"#,
+    r#" ++ "\x1f" ++ commit_id.shortest(8).rest()"#,
+    r#" ++ "\x1f" ++ if(current_working_copy, "1", "0") ++ if(immutable, "1", "0")"#,
+    r#" ++ if(conflict, "1", "0") ++ if(empty, "1", "0") ++ if(divergent, "1", "0")"#,
+    r#" ++ if(root, "1", "0")"#,
+    r#" ++ "\x1f" ++ author.name()"#,
+    r#" ++ "\x1f" ++ author.email()"#,
+    r#" ++ "\x1f" ++ author.timestamp().ago()"#,
+    r#" ++ "\x1f" ++ local_bookmarks.map(|b| if(b.conflict(), "c") ++ if(!b.synced(), "u")"#,
+    r#" ++ "\x1a" ++ b.name()).join("\x1c")"#,
+    r#" ++ "\x1f" ++ remote_bookmarks.filter(|b| b.remote() != "git")"#,
+    r#".map(|b| if(b.tracked(), "t") ++ "\x1a" ++ b.name() ++ "\x1a" ++ b.remote()).join("\x1c")"#,
+    r#" ++ "\x1f" ++ tags.map(|t| t.name()).join("\x1c")"#,
+    r#" ++ "\x1f" ++ working_copies"#,
+    r#" ++ "\n\x1d" ++ description.first_line() ++ "\n""#,
+);
+
+pub const DETAILS_TEMPLATE: &str = concat!(
+    r#"description ++ "\x1d" ++ parents.map(|p| p.commit_id()).join(",") ++ "\x1d""#,
+    r#" ++ self.diff().files().map(|e| e.status() ++ "\x1f" ++ e.source().path()"#,
+    r#" ++ "\x1f" ++ e.path()).join("\x1e")"#,
+);
+
+pub const CONFLICTED_FILES_TEMPLATE: &str = r#"if(conflict, path ++ "\x1e")"#;
+
+pub const TRUNK_TEMPLATE: &str = concat!(
+    r#"commit_id ++ "\x1f" ++ remote_bookmarks.filter(|b| b.remote() != "git")"#,
+    r#".map(|b| b.name() ++ "\x1a" ++ b.remote()).join("\x1c")"#,
+);
+
+/// The remote bookmark that `trunk()` resolves to, which "ship" moves forward and pushes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trunk {
+    pub commit_id: String,
+    pub bookmark: String,
+    pub remote: String,
+}
+
+pub fn parse_trunk(output: &str) -> Option<Trunk> {
+    let (commit_id, bookmarks) = output.trim_end().split_once(FIELD_SEPARATOR)?;
+    if !is_commit_id(commit_id) {
+        return None;
+    }
+    let (bookmark, remote) = split_list(bookmarks)
+        .filter_map(|entry| entry.split_once(FLAG_SEPARATOR))
+        .next()?;
+    Some(Trunk {
+        commit_id: commit_id.to_string(),
+        bookmark: bookmark.to_string(),
+        remote: remote.to_string(),
+    })
+}
+
+/// Converts a `/`-separated repository path into a relative path that cannot escape the
+/// directory it is joined onto.
+pub fn safe_relative_path(repo_path: &str) -> Option<std::path::PathBuf> {
+    let mut relative = std::path::PathBuf::new();
+    for component in repo_path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => return None,
+            component if component.contains(['\\', ':']) => return None,
+            component => relative.push(component),
+        }
+    }
+    (!relative.as_os_str().is_empty()).then_some(relative)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalBookmark {
+    pub name: String,
+    pub conflicted: bool,
+    pub unsynced: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteBookmark {
+    pub name: String,
+    pub remote: String,
+    pub tracked: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Change {
+    pub change_id: String,
+    pub change_id_prefix: String,
+    pub change_id_rest: String,
+    pub commit_id: String,
+    pub commit_id_prefix: String,
+    pub commit_id_rest: String,
+    pub is_working_copy: bool,
+    pub is_immutable: bool,
+    pub has_conflict: bool,
+    pub is_empty: bool,
+    pub is_divergent: bool,
+    pub is_root: bool,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: String,
+    pub local_bookmarks: Vec<LocalBookmark>,
+    pub remote_bookmarks: Vec<RemoteBookmark>,
+    pub tags: Vec<String>,
+    pub working_copies: String,
+    pub description_first_line: String,
+}
+
+impl Change {
+    pub fn short_change_id(&self) -> String {
+        format!("{}{}", self.change_id_prefix, self.change_id_rest)
+    }
+
+    pub fn title(&self) -> String {
+        if self.description_first_line.is_empty() {
+            format!("{} (no description set)", self.short_change_id())
+        } else {
+            format!("{} {}", self.short_change_id(), self.description_first_line)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphRowKind {
+    Header(usize),
+    Description(usize),
+    Edge,
+}
+
+impl GraphRowKind {
+    pub fn change_index(self) -> Option<usize> {
+        match self {
+            GraphRowKind::Header(index) | GraphRowKind::Description(index) => Some(index),
+            GraphRowKind::Edge => None,
+        }
+    }
+}
+
+/// One rendered line of `jj log`, keeping jj's own graph gutter so that node glyphs and edges
+/// are drawn exactly as jj draws them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphRow {
+    pub gutter: String,
+    pub kind: GraphRowKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogGraph {
+    pub changes: Vec<Change>,
+    pub rows: Vec<GraphRow>,
+}
+
+impl LogGraph {
+    pub fn index_of_change(&self, change_id: &str) -> Option<usize> {
+        self.changes
+            .iter()
+            .position(|change| change.change_id == change_id)
+    }
+
+    pub fn index_of_commit(&self, commit_id: &str) -> Option<usize> {
+        self.changes
+            .iter()
+            .position(|change| change.commit_id == commit_id)
+    }
+
+    pub fn working_copy_index(&self) -> Option<usize> {
+        self.changes
+            .iter()
+            .position(|change| change.is_working_copy)
+    }
+}
+
+pub fn parse_log(output: &str) -> Result<LogGraph> {
+    let mut graph = LogGraph::default();
+    for line in output.lines() {
+        if let Some(position) = line.find(HEADER_MARKER) {
+            let change = parse_change_header(&line[position + HEADER_MARKER.len_utf8()..])
+                .with_context(|| format!("unexpected jj log line: {line:?}"))?;
+            graph.rows.push(GraphRow {
+                gutter: line[..position].to_string(),
+                kind: GraphRowKind::Header(graph.changes.len()),
+            });
+            graph.changes.push(change);
+        } else if let Some(position) = line.find(DESCRIPTION_MARKER) {
+            let Some(index) = graph.changes.len().checked_sub(1) else {
+                bail!("jj log description line without a change: {line:?}");
+            };
+            graph.changes[index].description_first_line = line
+                [position + DESCRIPTION_MARKER.len_utf8()..]
+                .trim_end()
+                .to_string();
+            graph.rows.push(GraphRow {
+                gutter: line[..position].to_string(),
+                kind: GraphRowKind::Description(index),
+            });
+        } else {
+            graph.rows.push(GraphRow {
+                gutter: line.trim_end().to_string(),
+                kind: GraphRowKind::Edge,
+            });
+        }
+    }
+    Ok(graph)
+}
+
+fn parse_change_header(fields: &str) -> Result<Change> {
+    let fields: Vec<&str> = fields.split(FIELD_SEPARATOR).collect();
+    let [
+        change_id,
+        change_id_prefix,
+        change_id_rest,
+        commit_id,
+        commit_id_prefix,
+        commit_id_rest,
+        flags,
+        author_name,
+        author_email,
+        timestamp,
+        local_bookmarks,
+        remote_bookmarks,
+        tags,
+        working_copies,
+    ] = fields.as_slice()
+    else {
+        bail!("expected 14 fields, found {}", fields.len());
+    };
+    if !is_commit_id(commit_id) {
+        bail!("invalid commit id {commit_id:?}");
+    }
+    let flags: Vec<bool> = flags.chars().map(|flag| flag == '1').collect();
+    let [
+        is_working_copy,
+        is_immutable,
+        has_conflict,
+        is_empty,
+        is_divergent,
+        is_root,
+    ] = flags.as_slice()
+    else {
+        bail!("expected 6 flags, found {}", flags.len());
+    };
+    Ok(Change {
+        change_id: change_id.to_string(),
+        change_id_prefix: change_id_prefix.to_string(),
+        change_id_rest: change_id_rest.to_string(),
+        commit_id: commit_id.to_string(),
+        commit_id_prefix: commit_id_prefix.to_string(),
+        commit_id_rest: commit_id_rest.to_string(),
+        is_working_copy: *is_working_copy,
+        is_immutable: *is_immutable,
+        has_conflict: *has_conflict,
+        is_empty: *is_empty,
+        is_divergent: *is_divergent,
+        is_root: *is_root,
+        author_name: author_name.to_string(),
+        author_email: author_email.to_string(),
+        timestamp: timestamp.to_string(),
+        local_bookmarks: split_list(local_bookmarks)
+            .map(|entry| {
+                let (flags, name) = entry.split_once(FLAG_SEPARATOR).unwrap_or(("", entry));
+                LocalBookmark {
+                    name: name.to_string(),
+                    conflicted: flags.contains('c'),
+                    unsynced: flags.contains('u'),
+                }
+            })
+            .collect(),
+        remote_bookmarks: split_list(remote_bookmarks)
+            .filter_map(|entry| {
+                let mut parts = entry.split(FLAG_SEPARATOR);
+                let flags = parts.next()?;
+                let name = parts.next()?;
+                let remote = parts.next()?;
+                Some(RemoteBookmark {
+                    name: name.to_string(),
+                    remote: remote.to_string(),
+                    tracked: flags.contains('t'),
+                })
+            })
+            .collect(),
+        tags: split_list(tags).map(str::to_string).collect(),
+        working_copies: working_copies.to_string(),
+        description_first_line: String::new(),
+    })
+}
+
+fn split_list(list: &str) -> impl Iterator<Item = &str> {
+    list.split(LIST_SEPARATOR).filter(|entry| !entry.is_empty())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileStatus {
+    Modified,
+    Added,
+    Removed,
+    Renamed,
+    Copied,
+}
+
+impl FileStatus {
+    fn parse(status: &str) -> Self {
+        match status {
+            "added" => FileStatus::Added,
+            "removed" => FileStatus::Removed,
+            "renamed" => FileStatus::Renamed,
+            "copied" => FileStatus::Copied,
+            _ => FileStatus::Modified,
+        }
+    }
+
+    pub fn letter(self) -> &'static str {
+        match self {
+            FileStatus::Modified => "M",
+            FileStatus::Added => "A",
+            FileStatus::Removed => "D",
+            FileStatus::Renamed => "R",
+            FileStatus::Copied => "C",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub status: FileStatus,
+    pub source_path: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeDetails {
+    pub description: String,
+    pub parent_commit_ids: Vec<String>,
+    pub files: Vec<FileChange>,
+    pub conflicted_paths: Vec<String>,
+}
+
+pub fn parse_details(output: &str) -> Result<ChangeDetails> {
+    let mut sections = output.rsplitn(3, SECTION_SEPARATOR);
+    let (Some(files), Some(parents), Some(description)) =
+        (sections.next(), sections.next(), sections.next())
+    else {
+        bail!("unexpected jj change details output");
+    };
+    Ok(ChangeDetails {
+        description: description.trim_end().to_string(),
+        parent_commit_ids: parents
+            .split(',')
+            .filter(|id| is_commit_id(id))
+            .map(str::to_string)
+            .collect(),
+        files: files
+            .split(ENTRY_SEPARATOR)
+            .filter(|entry| !entry.is_empty())
+            .filter_map(|entry| {
+                let mut parts = entry.split(FIELD_SEPARATOR);
+                let status = FileStatus::parse(parts.next()?);
+                let source_path = normalize_path(parts.next()?);
+                let path = normalize_path(parts.next()?);
+                Some(FileChange {
+                    status,
+                    source_path,
+                    path,
+                })
+            })
+            .collect(),
+        conflicted_paths: Vec::new(),
+    })
+}
+
+pub fn parse_path_list(output: &str) -> Vec<String> {
+    output
+        .split(ENTRY_SEPARATOR)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(normalize_path)
+        .collect()
+}
+
+/// jj prints paths relative to the current directory using the platform separator; the panel
+/// always runs jj from the workspace root and works with `/`-separated repository paths.
+fn normalize_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+/// Quotes a string as a jj template/revset/fileset string literal.
+pub fn quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\t' => quoted.push_str("\\t"),
+            '\r' => quoted.push_str("\\r"),
+            character if character.is_ascii_control() => {
+                quoted.push_str(&format!("\\x{:02x}", character as u32))
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// A fileset that matches exactly one repository-relative path, regardless of any glob or
+/// fileset operator characters in the file name.
+pub fn file_pattern(repo_path: &str) -> String {
+    format!("root-file:{}", quote(repo_path))
+}
+
+/// A string pattern that matches exactly one bookmark or remote name.
+pub fn exact_pattern(name: &str) -> String {
+    format!("exact:{}", quote(name))
+}
+
+/// The panel addresses commits by commit id rather than change id so divergent changes are never
+/// ambiguous, and passes them to terminal commands, so they must be plain hex.
+fn is_commit_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn validate_bookmark_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("bookmark name is empty");
+    }
+    if name.starts_with('-') || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("{name:?} is not a valid bookmark name");
+    }
+    Ok(())
+}
+
+pub fn combine_descriptions(destination: &str, source: &str) -> String {
+    match (destination.trim().is_empty(), source.trim().is_empty()) {
+        (true, _) => source.trim_end().to_string(),
+        (false, true) => destination.trim_end().to_string(),
+        (false, false) => format!("{}\n\n{}", destination.trim_end(), source.trim_end()),
+    }
+}
+
+pub struct JjOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+impl JjOutput {
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+/// Git-style markers are what Zed's editor highlights, and jj parses every marker style when it
+/// snapshots the working copy, so this does not affect users' own `jj` invocations.
+const CONFLICT_MARKER_STYLE: &str = "ui.conflict-marker-style=git";
+
+pub fn base_args() -> [&'static str; 7] {
+    [
+        "--no-pager",
+        "--color",
+        "never",
+        "--config",
+        NO_EDITOR,
+        "--config",
+        CONFLICT_MARKER_STYLE,
+    ]
+}
+
+pub async fn run(binary: &Path, cwd: &Path, args: &[String]) -> Result<JjOutput> {
+    let mut command = util::command::new_command(binary);
+    command
+        .current_dir(cwd)
+        .args(base_args())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = command.output().await.with_context(|| {
+        format!(
+            "failed to run {}. Make sure Jujutsu is installed and on your PATH",
+            binary.display()
+        )
+    })?;
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        if stderr.is_empty() {
+            bail!("jj {} failed with {}", args.join(" "), output.status);
+        }
+        bail!("{stderr}");
+    }
+    Ok(JjOutput {
+        stdout: output.stdout,
+        stderr,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    fn header(fields: &[&str]) -> String {
+        format!("\u{1e}{}", fields.join("\u{1f}"))
+    }
+
+    #[test]
+    fn parses_graph_with_jj_gutter_and_two_line_nodes() {
+        let working_copy = header(&[
+            "yqykwxtnwvyprtvwkwulnmqqtrzvykww",
+            "y",
+            "qykwxtn",
+            "665db2382461c0bdaa5307c90c884272add7eb8a",
+            "6",
+            "65db238",
+            "100000",
+            "Tester",
+            "t@example.com",
+            "2 minutes ago",
+            "\u{1a}main\u{1c}cu\u{1a}feature/x",
+            "t\u{1a}main\u{1a}origin\u{1c}\u{1a}old\u{1a}upstream",
+            "v1.0",
+            "",
+        ]);
+        let conflicted = header(&[
+            "omnurszkzwsknwmvntxvuxzkmrwrottr",
+            "o",
+            "mnurszk",
+            "c540bc121333c811a1a38e3e97e5e5bae838c02d",
+            "c5",
+            "40bc12",
+            "001100",
+            "",
+            "",
+            "1 hour ago",
+            "",
+            "",
+            "",
+            "",
+        ]);
+        let output = format!(
+            "@  {working_copy}\n│  \u{1d}second change\n│ ×  {conflicted}\n├─╯  \u{1d}\n~  (elided revisions)\n"
+        );
+        let graph = parse_log(&output).unwrap();
+
+        assert_eq!(
+            graph.rows,
+            vec![
+                GraphRow {
+                    gutter: "@  ".into(),
+                    kind: GraphRowKind::Header(0)
+                },
+                GraphRow {
+                    gutter: "│  ".into(),
+                    kind: GraphRowKind::Description(0)
+                },
+                GraphRow {
+                    gutter: "│ ×  ".into(),
+                    kind: GraphRowKind::Header(1)
+                },
+                GraphRow {
+                    gutter: "├─╯  ".into(),
+                    kind: GraphRowKind::Description(1)
+                },
+                GraphRow {
+                    gutter: "~  (elided revisions)".into(),
+                    kind: GraphRowKind::Edge
+                },
+            ]
+        );
+
+        let first = &graph.changes[0];
+        assert!(first.is_working_copy && !first.is_immutable && !first.has_conflict);
+        assert_eq!(first.short_change_id(), "yqykwxtn");
+        assert_eq!(
+            format!("{}{}", first.commit_id_prefix, first.commit_id_rest),
+            "665db238"
+        );
+        assert_eq!(first.description_first_line, "second change");
+        assert_eq!(
+            first.local_bookmarks,
+            vec![
+                LocalBookmark {
+                    name: "main".into(),
+                    conflicted: false,
+                    unsynced: false
+                },
+                LocalBookmark {
+                    name: "feature/x".into(),
+                    conflicted: true,
+                    unsynced: true
+                },
+            ]
+        );
+        assert_eq!(
+            first.remote_bookmarks,
+            vec![
+                RemoteBookmark {
+                    name: "main".into(),
+                    remote: "origin".into(),
+                    tracked: true
+                },
+                RemoteBookmark {
+                    name: "old".into(),
+                    remote: "upstream".into(),
+                    tracked: false
+                },
+            ]
+        );
+        assert_eq!(first.tags, vec!["v1.0".to_string()]);
+
+        let second = &graph.changes[1];
+        assert!(second.has_conflict && second.is_empty && !second.is_working_copy);
+        assert_eq!(second.description_first_line, "");
+        assert_eq!(second.title(), "omnurszk (no description set)");
+        assert_eq!(graph.working_copy_index(), Some(0));
+        assert_eq!(
+            graph.index_of_commit("c540bc121333c811a1a38e3e97e5e5bae838c02d"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_headers() {
+        assert!(parse_log("@  \u{1e}too\u{1f}few\n").is_err());
+        assert!(parse_log("│  \u{1d}orphan description\n").is_err());
+    }
+
+    #[test]
+    fn parses_details_with_multiline_description_and_renames() {
+        let output = "Title\n\nBody with \u{1d}-free text\n\u{1d}aaa,bbb\u{1d}modified\u{1f}src/a.rs\u{1f}src/a.rs\u{1e}renamed\u{1f}old name.txt\u{1f}dir\\new name.txt\u{1e}added\u{1f}b\u{1f}b";
+        let details = parse_details(output).unwrap();
+        assert_eq!(details.description, "Title\n\nBody with \u{1d}-free text");
+        assert_eq!(details.parent_commit_ids, vec!["aaa", "bbb"]);
+        assert_eq!(
+            details.files,
+            vec![
+                FileChange {
+                    status: FileStatus::Modified,
+                    source_path: "src/a.rs".into(),
+                    path: "src/a.rs".into()
+                },
+                FileChange {
+                    status: FileStatus::Renamed,
+                    source_path: "old name.txt".into(),
+                    path: "dir/new name.txt".into()
+                },
+                FileChange {
+                    status: FileStatus::Added,
+                    source_path: "b".into(),
+                    path: "b".into()
+                },
+            ]
+        );
+
+        let empty = parse_details("\u{1d}\u{1d}").unwrap();
+        assert_eq!(empty, ChangeDetails::default());
+    }
+
+    #[test]
+    fn quotes_untrusted_names_for_jj_languages() {
+        assert_eq!(
+            file_pattern(r#"we"ird\ (1)*.txt"#),
+            r#"root-file:"we\"ird\\ (1)*.txt""#
+        );
+        assert_eq!(exact_pattern("feat\nx"), r#"exact:"feat\nx""#);
+        assert_eq!(quote("a\u{1}b"), r#""a\x01b""#);
+        assert_eq!(
+            parse_path_list("a b.txt\u{1e}dir\\c\u{1e}"),
+            vec!["a b.txt", "dir/c"]
+        );
+    }
+
+    #[test]
+    fn validates_ids_and_names() {
+        let header_with_commit_id = |commit_id: &str| {
+            format!(
+                "@  \u{1e}yq\u{1f}yq\u{1f}\u{1f}{commit_id}\u{1f}{commit_id}\u{1f}\u{1f}100000\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\n"
+            )
+        };
+        assert!(parse_log(&header_with_commit_id("665db2382461c0bd")).is_ok());
+        assert!(parse_log(&header_with_commit_id("abc | all()")).is_err());
+        assert!(parse_log(&header_with_commit_id("")).is_err());
+        assert_eq!(
+            parse_details("\u{1d}aaa,@-\u{1d}")
+                .unwrap()
+                .parent_commit_ids,
+            vec!["aaa"]
+        );
+        assert!(validate_bookmark_name("feature/x").is_ok());
+        assert!(validate_bookmark_name("--allow-backwards").is_err());
+        assert!(validate_bookmark_name("two words").is_err());
+        assert!(validate_bookmark_name("").is_err());
+    }
+
+    #[test]
+    fn parses_trunk_remote_bookmark() {
+        assert_eq!(
+            parse_trunk("abc123\u{1f}main\u{1a}origin\u{1c}main\u{1a}upstream\n"),
+            Some(Trunk {
+                commit_id: "abc123".into(),
+                bookmark: "main".into(),
+                remote: "origin".into(),
+            })
+        );
+        assert_eq!(parse_trunk("0000000000\u{1f}"), None);
+        assert_eq!(parse_trunk(""), None);
+    }
+
+    #[test]
+    fn rejects_paths_escaping_the_target_directory() {
+        assert_eq!(
+            safe_relative_path("src/a b.rs"),
+            Some(std::path::PathBuf::from("src").join("a b.rs"))
+        );
+        assert_eq!(safe_relative_path("../outside"), None);
+        assert_eq!(safe_relative_path("a/../../b"), None);
+        assert_eq!(safe_relative_path("C:/x"), None);
+        assert_eq!(safe_relative_path(""), None);
+    }
+
+    #[test]
+    fn combines_squashed_descriptions() {
+        assert_eq!(combine_descriptions("", "source\n"), "source");
+        assert_eq!(combine_descriptions("dest\n", "  "), "dest");
+        assert_eq!(combine_descriptions("dest\n", "source\n"), "dest\n\nsource");
+    }
+
+    /// Runs the panel's templates and command shapes against the installed `jj` in a throwaway
+    /// repository. Skipped when `jj` is not installed.
+    #[test]
+    fn templates_and_commands_round_trip_through_installed_jj() {
+        futures::executor::block_on(async {
+            let binary = Path::new("jj");
+            let directory = std::env::temp_dir().join(format!(
+                "zed-jj-panel-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or_default()
+            ));
+            if run(binary, &std::env::temp_dir(), &["--version".to_string()])
+                .await
+                .is_err()
+            {
+                eprintln!("jj is not installed; skipping");
+                return;
+            }
+            std::fs::create_dir_all(&directory).unwrap();
+            let jj = async |args: &[&str]| {
+                let mut all_args = vec![
+                    "--config".to_string(),
+                    "user.name=Test User".to_string(),
+                    "--config".to_string(),
+                    "user.email=test@example.com".to_string(),
+                ];
+                all_args.extend(args.iter().map(|arg| arg.to_string()));
+                run(binary, &directory, &all_args)
+                    .await
+                    .unwrap_or_else(|error| panic!("jj {args:?} failed: {error:#}"))
+            };
+            let log = async || {
+                let output = jj(&[
+                    "log",
+                    "--config",
+                    "ui.graph.style=curved",
+                    "-T",
+                    LOG_TEMPLATE,
+                ])
+                .await;
+                parse_log(&output.stdout_text()).unwrap()
+            };
+            let files = async |commit_id: &str| {
+                let output =
+                    jj(&["log", "--no-graph", "-r", commit_id, "-T", DETAILS_TEMPLATE]).await;
+                let mut paths: Vec<String> = parse_details(&output.stdout_text())
+                    .unwrap()
+                    .files
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect();
+                paths.sort();
+                paths
+            };
+
+            jj(&["git", "init", "--colocate"]).await;
+            std::fs::write(directory.join("a.txt"), "one\n").unwrap();
+            jj(&["describe", "--message=first change\n\nbody"]).await;
+            jj(&["new"]).await;
+            std::fs::write(directory.join("b c(1).txt"), "two\n").unwrap();
+            std::fs::write(directory.join("d.txt"), "three\n").unwrap();
+            jj(&["describe", "--message=second"]).await;
+
+            let graph = log().await;
+            assert_eq!(graph.changes.len(), 3);
+            let working_copy = &graph.changes[0];
+            assert!(working_copy.is_working_copy && !working_copy.is_immutable);
+            assert_eq!(working_copy.description_first_line, "second");
+            assert_eq!(graph.changes[1].description_first_line, "first change");
+            assert!(graph.changes[2].is_root && graph.changes[2].is_immutable);
+            assert!(graph.rows[0].gutter.starts_with('@'));
+            assert_eq!(graph.rows[1].kind, GraphRowKind::Description(0));
+            let working_copy_id = working_copy.commit_id.clone();
+            assert_eq!(files(&working_copy_id).await, vec!["b c(1).txt", "d.txt"]);
+
+            // Split one file out of the change, as the panel's "Split into New Change" does.
+            jj(&[
+                "split",
+                "-r",
+                &working_copy_id,
+                "--message=second",
+                "--",
+                &file_pattern("b c(1).txt"),
+            ])
+            .await;
+            let graph = log().await;
+            assert_eq!(graph.changes.len(), 4);
+            let (working_copy_id, parent_id) = (
+                graph.changes[0].commit_id.clone(),
+                graph.changes[1].commit_id.clone(),
+            );
+            assert_eq!(files(&working_copy_id).await, vec!["d.txt"]);
+            assert_eq!(files(&parent_id).await, vec!["b c(1).txt"]);
+
+            // Move the file back, as dropping a file onto a change does.
+            jj(&[
+                "squash",
+                "--from",
+                &parent_id,
+                "--into",
+                &working_copy_id,
+                "--keep-emptied",
+                "--",
+                &file_pattern("b c(1).txt"),
+            ])
+            .await;
+            let graph = log().await;
+            assert_eq!(
+                files(&graph.changes[0].commit_id).await,
+                vec!["b c(1).txt", "d.txt"]
+            );
+            assert!(graph.changes[1].is_empty);
+
+            // Create a conflict by rebasing one side onto the other.
+            jj(&["new", "root()", "--message=left"]).await;
+            std::fs::write(directory.join("m.txt"), "left\n").unwrap();
+            let left = log().await.changes[0].commit_id.clone();
+            jj(&["new", "root()", "--message=right"]).await;
+            std::fs::write(directory.join("m.txt"), "right\n").unwrap();
+            jj(&["rebase", "-r", "@", "--onto", &left]).await;
+            let graph = log().await;
+            let conflicted = graph
+                .changes
+                .iter()
+                .find(|change| change.is_working_copy)
+                .unwrap();
+            assert!(conflicted.has_conflict);
+            let output = jj(&[
+                "file",
+                "list",
+                "-r",
+                &conflicted.commit_id,
+                "-T",
+                CONFLICTED_FILES_TEMPLATE,
+            ])
+            .await;
+            assert_eq!(parse_path_list(&output.stdout_text()), vec!["m.txt"]);
+            let conflict_text = std::fs::read_to_string(directory.join("m.txt")).unwrap();
+            assert!(conflict_text.starts_with("<<<<<<<"), "{conflict_text}");
+
+            let output = jj(&["log", "--no-graph", "-r", "trunk()", "-T", TRUNK_TEMPLATE]).await;
+            assert_eq!(parse_trunk(&output.stdout_text()), None);
+
+            std::fs::remove_dir_all(&directory).ok();
+        });
+    }
+}

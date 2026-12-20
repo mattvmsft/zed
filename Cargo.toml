@@ -104,6 +104,7 @@ members = [
     "crates/input_latency_ui",
     "crates/inspector_ui",
     "crates/install_cli",
+    "crates/jj_ui",
     "crates/journal",
     "crates/json_schema_store",
     "crates/keymap_editor",
@@ -367,6 +368,7 @@ image_viewer = { path = "crates/image_viewer" }
 input_latency_ui = { path = "crates/input_latency_ui" }
 inspector_ui = { path = "crates/inspector_ui" }
 install_cli = { path = "crates/install_cli" }
+jj_ui = { path = "crates/jj_ui" }
 journal = { path = "crates/journal" }
 json_schema_store = { path = "crates/json_schema_store" }
 keymap_editor = { path = "crates/keymap_editor" }
