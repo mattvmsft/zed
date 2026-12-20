@@ -3554,37 +3554,36 @@ async fn materialize_diff(
         .join(commit_id.get(..12).unwrap_or(&commit_id));
 
     let old_path = directory.join("before").join(source_relative);
-    if !is_materialized(&old_path) {
-        let old_content = match (&parent, file.status) {
-            (Some(parent), status) if status != FileStatus::Added => {
-                file_content(&root, parent, &file.source_path).await?
-            }
-            _ => Vec::new(),
-        };
-        write_file(&old_path, &old_content)?;
-    }
+    let old_content = match (&parent, file.status) {
+        (Some(parent), status) if status != FileStatus::Added => {
+            file_content(&root, parent, &file.source_path).await?
+        }
+        _ => Vec::new(),
+    };
+    write_snapshot(&old_path, &old_content)?;
 
     let new_path = if is_working_copy && file.status != FileStatus::Removed {
         root.join(relative)
     } else {
         let new_path = directory.join("after").join(relative);
-        if !is_materialized(&new_path) {
-            let new_content = if file.status == FileStatus::Removed {
-                Vec::new()
-            } else {
-                file_content(&root, &commit_id, &file.path).await?
-            };
-            write_file(&new_path, &new_content)?;
-        }
+        let new_content = if file.status == FileStatus::Removed {
+            Vec::new()
+        } else {
+            file_content(&root, &commit_id, &file.path).await?
+        };
+        write_snapshot(&new_path, &new_content)?;
         new_path
     };
     Ok((old_path, new_path))
 }
 
-/// Both sides are snapshots of immutable commits (the directory is keyed by commit id and
-/// [`write_file`] writes atomically), so a file that already exists can be reused.
-fn is_materialized(path: &Path) -> bool {
-    path.is_file()
+/// Snapshots are always refreshed from jj because a diff view lets the user edit and save them,
+/// but an unchanged file is left alone so open buffers don't reload needlessly.
+fn write_snapshot(path: &Path, content: &[u8]) -> Result<()> {
+    if std::fs::read(path).is_ok_and(|existing| existing == content) {
+        return Ok(());
+    }
+    write_file(path, content)
 }
 
 async fn file_content(root: &Path, commit_id: &str, path: &str) -> Result<Vec<u8>> {
