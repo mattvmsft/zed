@@ -11,7 +11,6 @@ const FIELD_SEPARATOR: char = '\u{1f}';
 const LIST_SEPARATOR: char = '\u{1c}';
 const FLAG_SEPARATOR: char = '\u{1a}';
 const HEADER_MARKER: char = '\u{1e}';
-const DESCRIPTION_MARKER: char = '\u{1d}';
 const ENTRY_SEPARATOR: char = '\u{1e}';
 const SECTION_SEPARATOR: char = '\u{1d}';
 
@@ -38,7 +37,8 @@ pub const LOG_TEMPLATE: &str = concat!(
     r#".map(|b| if(b.tracked(), "t") ++ "\x1a" ++ b.name() ++ "\x1a" ++ b.remote()).join("\x1c")"#,
     r#" ++ "\x1f" ++ tags.map(|t| t.name()).join("\x1c")"#,
     r#" ++ "\x1f" ++ working_copies"#,
-    r#" ++ "\n\x1d" ++ description.first_line() ++ "\n""#,
+    r#" ++ "\x1f" ++ parents.map(|p| p.commit_id()).join(",")"#,
+    r#" ++ "\x1f" ++ description.first_line() ++ "\n""#,
 );
 
 pub const DETAILS_TEMPLATE: &str = concat!(
@@ -127,6 +127,7 @@ pub struct Change {
     pub remote_bookmarks: Vec<RemoteBookmark>,
     pub tags: Vec<String>,
     pub working_copies: String,
+    pub parent_commit_ids: Vec<String>,
     pub description_first_line: String,
 }
 
@@ -147,14 +148,13 @@ impl Change {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphRowKind {
     Header(usize),
-    Description(usize),
     Edge,
 }
 
 impl GraphRowKind {
     pub fn change_index(self) -> Option<usize> {
         match self {
-            GraphRowKind::Header(index) | GraphRowKind::Description(index) => Some(index),
+            GraphRowKind::Header(index) => Some(index),
             GraphRowKind::Edge => None,
         }
     }
@@ -205,18 +205,6 @@ pub fn parse_log(output: &str) -> Result<LogGraph> {
                 kind: GraphRowKind::Header(graph.changes.len()),
             });
             graph.changes.push(change);
-        } else if let Some(position) = line.find(DESCRIPTION_MARKER) {
-            let Some(index) = graph.changes.len().checked_sub(1) else {
-                bail!("jj log description line without a change: {line:?}");
-            };
-            graph.changes[index].description_first_line = line
-                [position + DESCRIPTION_MARKER.len_utf8()..]
-                .trim_end()
-                .to_string();
-            graph.rows.push(GraphRow {
-                gutter: line[..position].to_string(),
-                kind: GraphRowKind::Description(index),
-            });
         } else {
             graph.rows.push(GraphRow {
                 gutter: line.trim_end().to_string(),
@@ -228,7 +216,8 @@ pub fn parse_log(output: &str) -> Result<LogGraph> {
 }
 
 fn parse_change_header(fields: &str) -> Result<Change> {
-    let fields: Vec<&str> = fields.split(FIELD_SEPARATOR).collect();
+    // The description comes last so that any separator characters in it stay part of it.
+    let fields: Vec<&str> = fields.splitn(16, FIELD_SEPARATOR).collect();
     let [
         change_id,
         change_id_prefix,
@@ -244,9 +233,11 @@ fn parse_change_header(fields: &str) -> Result<Change> {
         remote_bookmarks,
         tags,
         working_copies,
+        parents,
+        description,
     ] = fields.as_slice()
     else {
-        bail!("expected 14 fields, found {}", fields.len());
+        bail!("expected 16 fields, found {}", fields.len());
     };
     if !is_commit_id(commit_id) {
         bail!("invalid commit id {commit_id:?}");
@@ -304,12 +295,43 @@ fn parse_change_header(fields: &str) -> Result<Change> {
             .collect(),
         tags: split_list(tags).map(str::to_string).collect(),
         working_copies: working_copies.to_string(),
-        description_first_line: String::new(),
+        parent_commit_ids: parents
+            .split(',')
+            .filter(|id| is_commit_id(id))
+            .map(str::to_string)
+            .collect(),
+        description_first_line: description.trim_end().to_string(),
     })
 }
 
 fn split_list(list: &str) -> impl Iterator<Item = &str> {
     list.split(LIST_SEPARATOR).filter(|entry| !entry.is_empty())
+}
+
+/// Shortens jj's relative timestamps ("8 hours ago", "1 month ago") to "8h" and "1mo".
+pub fn compact_age(timestamp: &str) -> String {
+    let mut words = timestamp.split_whitespace();
+    let (Some(count), Some(unit)) = (words.next(), words.next()) else {
+        return timestamp.to_string();
+    };
+    if count.parse::<u64>().is_err() {
+        return if timestamp.contains("second") || timestamp.contains("now") {
+            "now".to_string()
+        } else {
+            timestamp.to_string()
+        };
+    }
+    let suffix = match unit.trim_end_matches('s') {
+        "millisecond" | "second" => return "now".to_string(),
+        "minute" => "m",
+        "hour" => "h",
+        "day" => "d",
+        "week" => "w",
+        "month" => "mo",
+        "year" => "y",
+        _ => return timestamp.to_string(),
+    };
+    format!("{count}{suffix}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,16 +351,6 @@ impl FileStatus {
             "renamed" => FileStatus::Renamed,
             "copied" => FileStatus::Copied,
             _ => FileStatus::Modified,
-        }
-    }
-
-    pub fn letter(self) -> &'static str {
-        match self {
-            FileStatus::Modified => "M",
-            FileStatus::Added => "A",
-            FileStatus::Removed => "D",
-            FileStatus::Renamed => "R",
-            FileStatus::Copied => "C",
         }
     }
 }
@@ -527,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_graph_with_jj_gutter_and_two_line_nodes() {
+    fn parses_graph_with_jj_gutter() {
         let working_copy = header(&[
             "yqykwxtnwvyprtvwkwulnmqqtrzvykww",
             "y",
@@ -543,6 +555,8 @@ mod tests {
             "t\u{1a}main\u{1a}origin\u{1c}\u{1a}old\u{1a}upstream",
             "v1.0",
             "",
+            "c540bc121333c811a1a38e3e97e5e5bae838c02d",
+            "second change",
         ]);
         let conflicted = header(&[
             "omnurszkzwsknwmvntxvuxzkmrwrottr",
@@ -559,10 +573,10 @@ mod tests {
             "",
             "",
             "",
+            "aaa,bbb",
+            "",
         ]);
-        let output = format!(
-            "@  {working_copy}\n│  \u{1d}second change\n│ ×  {conflicted}\n├─╯  \u{1d}\n~  (elided revisions)\n"
-        );
+        let output = format!("@  {working_copy}\n│ ×  {conflicted}\n├─╯\n~  (elided revisions)\n");
         let graph = parse_log(&output).unwrap();
 
         assert_eq!(
@@ -573,16 +587,12 @@ mod tests {
                     kind: GraphRowKind::Header(0)
                 },
                 GraphRow {
-                    gutter: "│  ".into(),
-                    kind: GraphRowKind::Description(0)
-                },
-                GraphRow {
                     gutter: "│ ×  ".into(),
                     kind: GraphRowKind::Header(1)
                 },
                 GraphRow {
-                    gutter: "├─╯  ".into(),
-                    kind: GraphRowKind::Description(1)
+                    gutter: "├─╯".into(),
+                    kind: GraphRowKind::Edge
                 },
                 GraphRow {
                     gutter: "~  (elided revisions)".into(),
@@ -599,6 +609,10 @@ mod tests {
             "665db238"
         );
         assert_eq!(first.description_first_line, "second change");
+        assert_eq!(
+            first.parent_commit_ids,
+            vec!["c540bc121333c811a1a38e3e97e5e5bae838c02d"]
+        );
         assert_eq!(
             first.local_bookmarks,
             vec![
@@ -634,6 +648,7 @@ mod tests {
         let second = &graph.changes[1];
         assert!(second.has_conflict && second.is_empty && !second.is_working_copy);
         assert_eq!(second.description_first_line, "");
+        assert_eq!(second.parent_commit_ids, vec!["aaa", "bbb"]);
         assert_eq!(second.title(), "omnurszk (no description set)");
         assert_eq!(graph.working_copy_index(), Some(0));
         assert_eq!(
@@ -645,7 +660,17 @@ mod tests {
     #[test]
     fn rejects_malformed_headers() {
         assert!(parse_log("@  \u{1e}too\u{1f}few\n").is_err());
-        assert!(parse_log("│  \u{1d}orphan description\n").is_err());
+    }
+
+    #[test]
+    fn compacts_relative_ages() {
+        assert_eq!(compact_age("8 hours ago"), "8h");
+        assert_eq!(compact_age("1 month ago"), "1mo");
+        assert_eq!(compact_age("3 minutes ago"), "3m");
+        assert_eq!(compact_age("2 years ago"), "2y");
+        assert_eq!(compact_age("less than a second ago"), "now");
+        assert_eq!(compact_age("5 seconds ago"), "now");
+        assert_eq!(compact_age("in the future"), "in the future");
     }
 
     #[test]
@@ -697,7 +722,7 @@ mod tests {
     fn validates_ids_and_names() {
         let header_with_commit_id = |commit_id: &str| {
             format!(
-                "@  \u{1e}yq\u{1f}yq\u{1f}\u{1f}{commit_id}\u{1f}{commit_id}\u{1f}\u{1f}100000\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\n"
+                "@  \u{1e}yq\u{1f}yq\u{1f}\u{1f}{commit_id}\u{1f}{commit_id}\u{1f}\u{1f}100000\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\n"
             )
         };
         assert!(parse_log(&header_with_commit_id("665db2382461c0bd")).is_ok());
@@ -822,7 +847,11 @@ mod tests {
             assert_eq!(graph.changes[1].description_first_line, "first change");
             assert!(graph.changes[2].is_root && graph.changes[2].is_immutable);
             assert!(graph.rows[0].gutter.starts_with('@'));
-            assert_eq!(graph.rows[1].kind, GraphRowKind::Description(0));
+            assert_eq!(graph.rows[1].kind, GraphRowKind::Header(1));
+            assert_eq!(
+                graph.changes[0].parent_commit_ids,
+                vec![graph.changes[1].commit_id.clone()]
+            );
             let working_copy_id = working_copy.commit_id.clone();
             assert_eq!(files(&working_copy_id).await, vec!["b c(1).txt", "d.txt"]);
 

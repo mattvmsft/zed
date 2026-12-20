@@ -216,6 +216,8 @@ pub struct JjPanel {
     trunk: Option<Trunk>,
     revset: Option<String>,
     selection: Option<Selection>,
+    files_collapsed: bool,
+    editing_description: bool,
     details: Option<LoadedDetails>,
     description_editor: Entity<Editor>,
     loaded_description: Option<(String, String)>,
@@ -313,6 +315,8 @@ impl JjPanel {
                 trunk: None,
                 revset: None,
                 selection: None,
+                files_collapsed: false,
+                editing_description: false,
                 details: None,
                 description_editor,
                 loaded_description: None,
@@ -620,9 +624,81 @@ impl JjPanel {
         };
         if self.selection.as_ref() != Some(&selection) {
             self.selection = Some(selection);
+            self.files_collapsed = false;
             self.load_details(cx);
         }
         cx.notify();
+    }
+
+    fn toggle_files(&mut self, commit_id: &str, cx: &mut Context<Self>) {
+        let is_selected = self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.commit_id == commit_id);
+        if is_selected {
+            self.files_collapsed = !self.files_collapsed;
+            cx.notify();
+        } else {
+            self.select(commit_id, cx);
+        }
+    }
+
+    fn edit_description(&mut self, commit_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(change) = self.change(commit_id) else {
+            return;
+        };
+        if change.is_immutable {
+            self.set_status("Immutable changes can't be described", true, cx);
+            return;
+        }
+        let commit_id = commit_id.to_string();
+        self.select(&commit_id, cx);
+        self.editing_description = true;
+        window.focus(&self.description_editor.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn close_description_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_description = false;
+        if let Some((_, description)) = self.loaded_description.clone()
+            && let Some(buffer) = self
+                .description_editor
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .as_singleton()
+        {
+            buffer.update(cx, |buffer, cx| buffer.set_text(description, cx));
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn discard_file(
+        &mut self,
+        commit_id: String,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_operation(
+            format!("Discard the changes to \"{path}\" in this change?"),
+            Some(
+                "The file is restored from the change's parent. Use Undo to bring the changes back."
+                    .to_string(),
+            ),
+            "Discard",
+            "Discard changes",
+            vec![vec![
+                "restore".to_string(),
+                "--changes-in".to_string(),
+                commit_id,
+                "--".to_string(),
+                jj::file_pattern(&path),
+            ]],
+            window,
+            cx,
+        )
     }
 
     fn load_details(&mut self, cx: &mut Context<Self>) {
@@ -634,6 +710,14 @@ impl JjPanel {
         let commit_id = change.commit_id.clone();
         let has_conflict = change.has_conflict;
         let is_immutable = change.is_immutable;
+        if self
+            .details
+            .as_ref()
+            .is_none_or(|details| details.commit_id != commit_id)
+        {
+            self.description_editor
+                .update(cx, |editor, _| editor.set_read_only(true));
+        }
         self.details_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn({
@@ -980,6 +1064,7 @@ impl JjPanel {
         let commit_id = change.commit_id.clone();
         let message = self.description_editor.read(cx).text(cx);
         self.loaded_description = None;
+        self.editing_description = false;
         self.run_operation(
             "Describe",
             vec![vec![
@@ -1086,11 +1171,7 @@ impl JjPanel {
     }
 
     fn single_parent(&self, commit_id: &str) -> Option<String> {
-        let details = self
-            .details
-            .as_ref()
-            .filter(|details| details.commit_id == commit_id)?;
-        match details.details.parent_commit_ids.as_slice() {
+        match self.change(commit_id)?.parent_commit_ids.as_slice() {
             [parent] => Some(parent.clone()),
             _ => None,
         }
@@ -1191,12 +1272,10 @@ impl JjPanel {
         if let Some(change) = self.graph.changes.get(next) {
             let commit_id = change.commit_id.clone();
             self.select(&commit_id, cx);
-            if let Some(row) = self
-                .graph
-                .rows
-                .iter()
-                .position(|row| row.kind == GraphRowKind::Header(next))
-            {
+            if let Some(row) = self.visible_rows().iter().position(|row| {
+                matches!(row.kind, VisibleRowKind::Graph(index)
+                    if self.graph.rows.get(index).map(|row| row.kind) == Some(GraphRowKind::Header(next)))
+            }) {
                 self.scroll_handle
                     .scroll_to_item(row, ScrollStrategy::Nearest);
             }
@@ -1352,6 +1431,10 @@ impl JjPanel {
                 .item(action("Edit Change", mutable && !is_working_copy, {
                     let id = id.clone();
                     Box::new(move |panel, _, cx| panel.edit_change(&id, cx))
+                }))
+                .item(action("Edit Description…", mutable, {
+                    let id = id.clone();
+                    Box::new(move |panel, window, cx| panel.edit_description(&id, window, cx))
                 }))
                 .item(action("New Change on Top", true, {
                     let id = id.clone();
@@ -1801,7 +1884,10 @@ impl JjPanel {
                 }))
                 .item(action(
                     "Move to Working Copy",
-                    mutable && working_copy.as_ref().is_some_and(|working_copy| working_copy != &id),
+                    mutable
+                        && working_copy
+                            .as_ref()
+                            .is_some_and(|working_copy| working_copy != &id),
                     {
                         let file = DraggedFile {
                             commit_id: id.clone(),
@@ -1817,24 +1903,9 @@ impl JjPanel {
                 ))
                 .item(action("Discard Changes…", mutable, {
                     let id = id.clone();
-                    let fileset = fileset.clone();
                     let path = file.path.clone();
                     Box::new(move |panel, window, cx| {
-                        panel.confirm_operation(
-                            format!("Discard the changes to \"{path}\" in this change?"),
-                            Some("The file is restored from the change's parent. Use Undo to bring the changes back.".to_string()),
-                            "Discard",
-                            "Discard changes",
-                            vec![vec![
-                                "restore".to_string(),
-                                "--changes-in".to_string(),
-                                id.clone(),
-                                "--".to_string(),
-                                fileset.clone(),
-                            ]],
-                            window,
-                            cx,
-                        )
+                        panel.discard_file(id.clone(), path.clone(), window, cx)
                     })
                 }));
             menu
@@ -2084,13 +2155,15 @@ impl JjPanel {
     }
 
     fn render_graph(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let row_count = self.graph.rows.len();
+        let row_count = self.visible_rows().len();
         uniform_list(
             "jj-graph",
             row_count,
             cx.processor(|this, range: Range<usize>, _window, cx| {
+                let rows = this.visible_rows();
+                let style = GraphStyle::new(cx);
                 range
-                    .filter_map(|index| this.render_row(index, cx))
+                    .filter_map(|index| this.render_visible_row(&rows, index, &style, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -2098,41 +2171,379 @@ impl JjPanel {
         .track_scroll(&self.scroll_handle)
     }
 
-    fn render_row(&self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let row = self.graph.rows.get(index)?;
-        let colors = GraphColors::new(cx);
-        let (text, highlights) = self.row_text(row, &colors);
-        let line = div()
-            .w_full()
-            .px_2()
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .font_buffer(cx)
-            .text_ui_sm(cx)
-            .child(StyledText::new(text).with_highlights(highlights));
-        let Some(change) = row
-            .kind
-            .change_index()
-            .and_then(|change_index| self.graph.changes.get(change_index))
-        else {
-            return Some(div().id(("jj-row", index)).child(line).into_any_element());
+    /// The graph rows, with the selected change's conflicts and files listed under it.
+    fn visible_rows(&self) -> Vec<VisibleRow> {
+        let expanded_commit = (!self.files_collapsed)
+            .then(|| self.selected_change())
+            .flatten()
+            .map(|change| change.commit_id.as_str());
+        let mut rows = Vec::with_capacity(self.graph.rows.len());
+        for (index, row) in self.graph.rows.iter().enumerate() {
+            let (gutter, text) = split_gutter(&row.gutter);
+            let expanded = row
+                .kind
+                .change_index()
+                .and_then(|change_index| self.graph.changes.get(change_index))
+                .filter(|change| Some(change.commit_id.as_str()) == expanded_commit);
+            let continuation = expanded
+                .map(|change| continuation_gutter(&gutter, !change.parent_commit_ids.is_empty()));
+            rows.push(VisibleRow {
+                kind: VisibleRowKind::Graph(index),
+                gutter,
+                text,
+            });
+            let (Some(change), Some(continuation)) = (expanded, continuation) else {
+                continue;
+            };
+            let child = |kind: VisibleRowKind| VisibleRow {
+                kind,
+                gutter: continuation.clone(),
+                text: String::new(),
+            };
+            match self
+                .details
+                .as_ref()
+                .filter(|details| details.commit_id == change.commit_id)
+            {
+                Some(details) => {
+                    let details = &details.details;
+                    rows.extend(
+                        (0..details.conflicted_paths.len())
+                            .map(|index| child(VisibleRowKind::Conflict(index))),
+                    );
+                    rows.extend(
+                        (0..details.files.len()).map(|index| child(VisibleRowKind::File(index))),
+                    );
+                    if details.conflicted_paths.is_empty() && details.files.is_empty() {
+                        rows.push(child(VisibleRowKind::Placeholder("No changes")));
+                    }
+                }
+                None => rows.push(child(VisibleRowKind::Placeholder("Loading…"))),
+            }
+        }
+        rows
+    }
+
+    fn render_visible_row(
+        &self,
+        rows: &[VisibleRow],
+        index: usize,
+        style: &GraphStyle,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let row = rows.get(index)?;
+        let context = RowContext {
+            index,
+            gutter: &row.gutter,
+            previous: index
+                .checked_sub(1)
+                .and_then(|previous| rows.get(previous))
+                .map(|row| row.gutter.as_slice()),
+            next: rows.get(index + 1).map(|row| row.gutter.as_slice()),
+            style,
         };
+        let plain_row = |label: Option<Label>| {
+            h_flex()
+                .id(("jj-row", index))
+                .w_full()
+                .h(px(ROW_HEIGHT))
+                .pl_1()
+                .gap_1()
+                .overflow_hidden()
+                .child(render_gutter(&context, None))
+                .children(label)
+                .into_any_element()
+        };
+        match row.kind {
+            VisibleRowKind::Graph(graph_index) => {
+                let change = self
+                    .graph
+                    .rows
+                    .get(graph_index)?
+                    .kind
+                    .change_index()
+                    .and_then(|change_index| self.graph.changes.get(change_index));
+                Some(match change {
+                    Some(change) => self.render_change_row(&context, change, cx),
+                    None => plain_row((!row.text.is_empty()).then(|| {
+                        Label::new(row.text.clone())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .italic()
+                    })),
+                })
+            }
+            VisibleRowKind::File(file_index) => {
+                let change = self.selected_change()?;
+                let file = self.details.as_ref()?.details.files.get(file_index)?;
+                Some(self.render_file_row(&context, change, file, cx))
+            }
+            VisibleRowKind::Conflict(conflict_index) => {
+                let change = self.selected_change()?;
+                let path = self
+                    .details
+                    .as_ref()?
+                    .details
+                    .conflicted_paths
+                    .get(conflict_index)?;
+                Some(self.render_conflict_row(&context, change, path, cx))
+            }
+            VisibleRowKind::Placeholder(text) => Some(plain_row(Some(
+                Label::new(text).size(LabelSize::XSmall).color(Color::Muted),
+            ))),
+        }
+    }
+
+    fn render_change_row(
+        &self,
+        context: &RowContext,
+        change: &jj::Change,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let index = context.index;
+        let style = context.style;
         let commit_id = change.commit_id.clone();
         let is_selected = self
             .selection
             .as_ref()
             .is_some_and(|selection| selection.commit_id == commit_id);
-        let theme_colors = cx.theme().colors();
-        let drop_background = theme_colors.drop_target_background;
-        let selected_background = theme_colors.ghost_element_selected;
-        let hover_background = theme_colors.ghost_element_hover;
-        let mut element = div()
+        let is_expanded = is_selected && !self.files_collapsed;
+        let mutable = !change.is_immutable;
+        let group: SharedString = format!("jj-change-{index}").into();
+        let row_background = if is_selected {
+            style.panel.blend(style.selected)
+        } else {
+            style.panel
+        };
+
+        let title = h_flex().flex_1().min_w_0().overflow_hidden();
+        let title = if change.is_root {
+            title.child(
+                Label::new("root()")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+        } else if change.description_first_line.is_empty() {
+            if mutable {
+                title.child(
+                    h_flex()
+                        .id(("jj-describe", index))
+                        .flex_none()
+                        .gap_1()
+                        .px_1p5()
+                        .rounded_sm()
+                        .bg(style.chip)
+                        .hover(|this| this.bg(style.hover))
+                        .child(
+                            Icon::new(IconName::Pencil)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            Label::new("Describe")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .on_click(cx.listener({
+                            let commit_id = commit_id.clone();
+                            move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.edit_description(&commit_id, window, cx);
+                            }
+                        })),
+                )
+            } else {
+                title.child(
+                    Label::new("(no description)")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .italic(),
+                )
+            }
+        } else {
+            title.child(
+                Label::new(change.description_first_line.clone())
+                    .size(LabelSize::Small)
+                    .truncate()
+                    .when(change.is_immutable, |label| label.color(Color::Muted)),
+            )
+        };
+
+        let mut actions = Vec::new();
+        if mutable
+            && let Some(parent) = self.single_parent(&commit_id)
+            && self
+                .change(&parent)
+                .is_none_or(|parent| !parent.is_immutable)
+        {
+            let commit_id = commit_id.clone();
+            actions.push(hover_button(
+                ("jj-squash", index),
+                IconName::ArrowDown,
+                "Squash into Parent",
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.squash(commit_id.clone(), parent.clone(), cx);
+                }),
+            ));
+        }
+        actions.push(hover_button(
+            ("jj-new-on", index),
+            IconName::Plus,
+            "New Change on Top",
+            cx.listener({
+                let commit_id = commit_id.clone();
+                move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.new_change(&commit_id, None, cx);
+                }
+            }),
+        ));
+        if mutable && !change.is_working_copy {
+            actions.push(hover_button(
+                ("jj-edit", index),
+                IconName::LocationEdit,
+                "Edit Change (Move Working Copy Here)",
+                cx.listener({
+                    let commit_id = commit_id.clone();
+                    move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.edit_change(&commit_id, cx);
+                    }
+                }),
+            ));
+        }
+        if mutable {
+            actions.push(hover_button(
+                ("jj-edit-description", index),
+                IconName::Pencil,
+                "Edit Description",
+                cx.listener({
+                    let commit_id = commit_id.clone();
+                    move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.edit_description(&commit_id, window, cx);
+                    }
+                }),
+            ));
+        }
+
+        let mut element = h_flex()
             .id(("jj-row", index))
+            .group(group.clone())
+            .relative()
             .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl_1()
+            .pr_1()
+            .gap_1()
+            .overflow_hidden()
             .cursor_pointer()
-            .when(is_selected, |this| this.bg(selected_background))
-            .hover(|style| style.bg(hover_background))
-            .child(line)
+            .when(is_selected, |this| this.bg(style.selected))
+            .hover(|this| this.bg(style.hover))
+            .child(render_gutter(context, Some(node_style(change, style))))
+            .child(
+                div()
+                    .id(("jj-disclosure", index))
+                    .flex_none()
+                    .child(
+                        Icon::new(if is_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                    .on_click(cx.listener({
+                        let commit_id = commit_id.clone();
+                        move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_files(&commit_id, cx);
+                        }
+                    })),
+            )
+            .when(change.is_working_copy, |this| {
+                this.child(pill(None, "You are here".into(), style.accent))
+            })
+            .when(change.has_conflict, |this| {
+                this.child(
+                    Icon::new(IconName::Warning)
+                        .size(IconSize::XSmall)
+                        .color(Color::Error),
+                )
+            })
+            .children(change.local_bookmarks.iter().map(|bookmark| {
+                let suffix = if bookmark.conflicted {
+                    "??"
+                } else if bookmark.unsynced {
+                    "*"
+                } else {
+                    ""
+                };
+                pill(
+                    Some(IconName::Bookmark),
+                    format!("{}{suffix}", bookmark.name).into(),
+                    if bookmark.conflicted {
+                        style.error
+                    } else {
+                        style.change_id
+                    },
+                )
+            }))
+            .children(
+                change
+                    .remote_bookmarks
+                    .iter()
+                    .filter(|remote| {
+                        !change
+                            .local_bookmarks
+                            .iter()
+                            .any(|local| local.name == remote.name)
+                    })
+                    .map(|bookmark| {
+                        pill(
+                            Some(IconName::Bookmark),
+                            format!("{}@{}", bookmark.name, bookmark.remote).into(),
+                            style.muted,
+                        )
+                    }),
+            )
+            .children(
+                change
+                    .tags
+                    .iter()
+                    .map(|tag| pill(None, tag.clone().into(), style.change_id)),
+            )
+            .child(title)
+            .when(change.is_divergent, |this| {
+                this.child(
+                    Label::new("divergent")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Error),
+                )
+            })
+            .when(!change.is_root, |this| {
+                this.child(
+                    Label::new(jj::compact_age(&change.timestamp))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
+            .child(change_id_chip(change, style, cx))
+            .child(
+                h_flex()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .h_full()
+                    .pl_2()
+                    .pr_1()
+                    .gap_0p5()
+                    .bg(row_background.blend(style.hover))
+                    .visible_on_hover(group)
+                    .children(actions),
+            )
             .on_click(cx.listener({
                 let commit_id = commit_id.clone();
                 move |this, event: &ClickEvent, _, cx| {
@@ -2153,8 +2564,14 @@ impl JjPanel {
                     }
                 }),
             )
-            .drag_over::<DraggedChange>(move |style, _, _, _| style.bg(drop_background))
-            .drag_over::<DraggedFile>(move |style, _, _, _| style.bg(drop_background))
+            .drag_over::<DraggedChange>({
+                let drop = style.drop;
+                move |this, _, _, _| this.bg(drop)
+            })
+            .drag_over::<DraggedFile>({
+                let drop = style.drop;
+                move |this, _, _, _| this.bg(drop)
+            })
             .on_drop(cx.listener({
                 let commit_id = commit_id.clone();
                 move |this, dragged: &DraggedChange, window, cx| {
@@ -2166,347 +2583,262 @@ impl JjPanel {
                 let commit_id = commit_id.clone();
                 move |this, dragged: &DraggedFile, _, cx| this.move_file(dragged, &commit_id, cx)
             }));
-        if !change.is_immutable {
+        if mutable {
             let dragged = DraggedChange {
                 commit_id,
                 label: change.title().into(),
             };
             element = element.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()));
         }
-        Some(element.into_any_element())
+        element.into_any_element()
     }
 
-    /// Builds one graph line, coloured like jj's default terminal theme: magenta change ids with
-    /// the unique prefix in bold, blue commit ids, yellow authors, cyan timestamps, green for the
-    /// working copy and empty changes, and red for conflicts.
-    fn row_text(
+    fn render_file_row(
         &self,
-        row: &jj::GraphRow,
-        colors: &GraphColors,
-    ) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
-        let mut line = StyledLine::default();
-        let change = row
-            .kind
-            .change_index()
-            .and_then(|change_index| self.graph.changes.get(change_index));
-        let Some(change) = change else {
-            line.push(&row.gutter, colors.muted, false);
-            return line.finish();
+        context: &RowContext,
+        change: &jj::Change,
+        file: &FileChange,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let index = context.index;
+        let style = context.style;
+        let group: SharedString = format!("jj-file-{index}").into();
+        let mutable = !change.is_immutable;
+        let commit_id = change.commit_id.clone();
+        let (icon, color) = match file.status {
+            FileStatus::Added => (IconName::SquarePlus, Color::Created),
+            FileStatus::Removed => (IconName::SquareMinus, Color::Deleted),
+            FileStatus::Renamed | FileStatus::Copied => (IconName::SquareR, Color::Modified),
+            FileStatus::Modified => (IconName::SquareDot, Color::Modified),
         };
-        let emphasis = change.is_working_copy;
-        match row.kind {
-            GraphRowKind::Header(_) => {
-                let node_color = if change.has_conflict {
-                    colors.red
-                } else if change.is_working_copy {
-                    colors.green
-                } else if change.is_immutable {
-                    colors.cyan
-                } else {
-                    colors.text
-                };
-                for character in row.gutter.chars() {
-                    let color = if is_graph_node(character) {
-                        node_color
-                    } else {
-                        colors.muted
-                    };
-                    line.push(
-                        character.encode_utf8(&mut [0; 4]),
-                        color,
-                        is_graph_node(character),
-                    );
-                }
-                line.push(&change.change_id_prefix, colors.magenta, true);
-                line.push(&change.change_id_rest, colors.muted, emphasis);
-                if change.is_root {
-                    line.push(" root()", colors.green, emphasis);
-                } else {
-                    let author = if change.author_email.is_empty() {
-                        &change.author_name
-                    } else {
-                        &change.author_email
-                    };
-                    if !author.is_empty() {
-                        line.push(" ", colors.text, false);
-                        line.push(author, colors.yellow, emphasis);
-                    }
-                    line.push(" ", colors.text, false);
-                    line.push(&change.timestamp, colors.cyan, emphasis);
-                }
-                for bookmark in &change.local_bookmarks {
-                    line.push(" ", colors.text, false);
-                    line.push(&bookmark.name, colors.magenta, true);
-                    if bookmark.conflicted {
-                        line.push("??", colors.red, true);
-                    } else if bookmark.unsynced {
-                        line.push("*", colors.magenta, true);
-                    }
-                }
-                for bookmark in change.remote_bookmarks.iter().filter(|remote| {
-                    !change
-                        .local_bookmarks
-                        .iter()
-                        .any(|local| local.name == remote.name)
-                }) {
-                    line.push(" ", colors.text, false);
-                    line.push(
-                        &format!("{}@{}", bookmark.name, bookmark.remote),
-                        colors.magenta,
-                        false,
-                    );
-                }
-                for tag in &change.tags {
-                    line.push(" ", colors.text, false);
-                    line.push(tag, colors.magenta, true);
-                }
-                if !change.working_copies.is_empty() && !change.is_working_copy {
-                    line.push(" ", colors.text, false);
-                    line.push(&change.working_copies, colors.green, true);
-                }
-                line.push(" ", colors.text, false);
-                line.push(&change.commit_id_prefix, colors.blue, true);
-                line.push(&change.commit_id_rest, colors.muted, emphasis);
-                if change.is_divergent {
-                    line.push(" divergent", colors.red, true);
-                }
-                if change.has_conflict {
-                    line.push(" conflict", colors.red, true);
-                }
-            }
-            GraphRowKind::Description(_) => {
-                line.push(&row.gutter, colors.muted, false);
-                if change.is_root {
-                    return line.finish();
-                }
-                if change.is_empty {
-                    line.push("(empty) ", colors.green, emphasis);
-                }
-                if change.description_first_line.is_empty() {
-                    line.push("(no description set)", colors.yellow, emphasis);
-                } else {
-                    line.push(&change.description_first_line, colors.text, emphasis);
-                }
-            }
-            GraphRowKind::Edge => line.push(&row.gutter, colors.muted, false),
+        let (directory, name) = match file.path.rsplit_once('/') {
+            Some((directory, name)) => (Some(directory.to_string()), name.to_string()),
+            None => (None, file.path.clone()),
+        };
+        let detail = if file.source_path != file.path {
+            Some(format!("from {}", file.source_path))
+        } else {
+            directory
+        };
+
+        let mut actions = Vec::new();
+        if mutable
+            && let Some(parent) = self.single_parent(&commit_id)
+            && self
+                .change(&parent)
+                .is_none_or(|parent| !parent.is_immutable)
+        {
+            let dragged = DraggedFile {
+                commit_id: commit_id.clone(),
+                path: file.path.clone(),
+            };
+            actions.push(hover_button(
+                ("jj-file-to-parent", index),
+                IconName::ArrowUp,
+                "Move to Parent",
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.move_file(&dragged, &parent, cx);
+                }),
+            ));
         }
-        line.finish()
+        if mutable {
+            let commit_id = commit_id.clone();
+            let path = file.path.clone();
+            actions.push(hover_button(
+                ("jj-file-discard", index),
+                IconName::Close,
+                "Discard Changes…",
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.discard_file(commit_id.clone(), path.clone(), window, cx);
+                }),
+            ));
+        }
+        if change.is_working_copy && file.status != FileStatus::Removed {
+            let path = file.path.clone();
+            actions.push(hover_button(
+                ("jj-file-open", index),
+                IconName::FileTextOutlined,
+                "Open File",
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_file(&path, window, cx);
+                }),
+            ));
+        }
+
+        let mut element = h_flex()
+            .id(("jj-row", index))
+            .group(group.clone())
+            .relative()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl_1()
+            .pr_1()
+            .gap_1()
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|this| this.bg(style.hover))
+            .child(render_gutter(context, None))
+            .child(div().flex_none().w(px(DISCLOSURE_WIDTH)))
+            .child(Icon::new(icon).size(IconSize::Small).color(color))
+            .child(
+                Label::new(name)
+                    .size(LabelSize::Small)
+                    .color(color)
+                    .single_line(),
+            )
+            .children(detail.map(|detail| {
+                div().min_w_0().overflow_hidden().child(
+                    Label::new(detail)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
+            }))
+            .child(div().flex_1())
+            .when(!actions.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .h_full()
+                        .pl_2()
+                        .pr_1()
+                        .gap_0p5()
+                        .bg(style.panel.blend(style.hover))
+                        .visible_on_hover(group)
+                        .children(actions),
+                )
+            })
+            .on_click(cx.listener({
+                let file = file.clone();
+                move |this, _: &ClickEvent, window, cx| this.open_diff(file.clone(), window, cx)
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let file = file.clone();
+                    move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.deploy_file_menu(file.clone(), false, event.position, window, cx)
+                    }
+                }),
+            );
+        if mutable {
+            let dragged = DraggedFile {
+                commit_id,
+                path: file.path.clone(),
+            };
+            element = element.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()));
+        }
+        element.into_any_element()
     }
 
-    fn render_details(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let change = self.selected_change()?;
-        let details = self
-            .details
-            .as_ref()
-            .filter(|details| details.commit_id == change.commit_id)?;
-        let colors = GraphColors::new(cx);
-        let mutable = !change.is_immutable;
-        let can_describe = mutable && self.description_is_dirty(cx) && self.operation.is_none();
-        let commit_id = change.commit_id.clone();
-
-        let mut badges = Vec::new();
-        if change.is_working_copy {
-            badges.push(("working copy", colors.green));
-        }
-        if change.is_immutable {
-            badges.push(("immutable", colors.cyan));
-        }
-        if change.has_conflict {
-            badges.push(("conflict", colors.red));
-        }
-        if change.is_divergent {
-            badges.push(("divergent", colors.red));
-        }
-
-        let header = h_flex()
-            .gap_2()
-            .child(
-                div().font_buffer(cx).text_ui_sm(cx).child(
-                    StyledText::new(format!(
-                        "{}{} {}{}",
-                        change.change_id_prefix,
-                        change.change_id_rest,
-                        change.commit_id_prefix,
-                        change.commit_id_rest
-                    ))
-                    .with_highlights([
-                        (
-                            0..change.change_id_prefix.len(),
-                            highlight(colors.magenta, true),
-                        ),
-                        (
-                            change.change_id_prefix.len()
-                                ..change.change_id_prefix.len() + change.change_id_rest.len(),
-                            highlight(colors.muted, false),
-                        ),
-                        (
-                            change.change_id_prefix.len() + change.change_id_rest.len() + 1
-                                ..change.change_id_prefix.len()
-                                    + change.change_id_rest.len()
-                                    + 1
-                                    + change.commit_id_prefix.len(),
-                            highlight(colors.blue, true),
-                        ),
-                    ]),
-                ),
-            )
-            .children(badges.into_iter().map(|(label, color)| {
-                div()
-                    .px_1()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(color)
-                    .text_color(color)
-                    .text_ui_xs(cx)
-                    .child(label)
-            }));
-
-        let describe = h_flex()
+    fn render_conflict_row(
+        &self,
+        context: &RowContext,
+        change: &jj::Change,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let index = context.index;
+        let can_open = change.is_working_copy;
+        let file = FileChange {
+            status: FileStatus::Modified,
+            source_path: path.to_string(),
+            path: path.to_string(),
+        };
+        h_flex()
+            .id(("jj-row", index))
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl_1()
+            .pr_1()
             .gap_1()
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|this| this.bg(context.style.hover))
+            .child(render_gutter(context, None))
+            .child(div().flex_none().w(px(DISCLOSURE_WIDTH)))
             .child(
-                Button::new("jj-describe", "Describe")
-                    .style(ButtonStyle::Filled)
-                    .disabled(!can_describe)
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.describe_selected(cx)),
-                    ),
+                Icon::new(IconName::Warning)
+                    .size(IconSize::Small)
+                    .color(Color::Error),
             )
-            .when(mutable && !change.is_working_copy, |this| {
-                this.child(
-                    Button::new("jj-edit", "Edit")
-                        .disabled(self.operation.is_some())
-                        .on_click(cx.listener({
-                            let commit_id = commit_id.clone();
-                            move |this, _: &ClickEvent, _, cx| this.edit_change(&commit_id, cx)
-                        })),
-                )
-            })
             .child(
-                Button::new("jj-new-on", "New on Top")
-                    .disabled(self.operation.is_some())
-                    .on_click(cx.listener({
-                        let commit_id = commit_id.clone();
-                        move |this, _: &ClickEvent, _, cx| this.new_change(&commit_id, None, cx)
-                    })),
-            );
-
-        let hover_background = cx.theme().colors().ghost_element_hover;
-        let conflicted: Vec<String> = details.details.conflicted_paths.clone();
-        let conflict_rows = conflicted.iter().enumerate().map(|(index, path)| {
-            let file = FileChange {
-                status: FileStatus::Modified,
-                source_path: path.clone(),
-                path: path.clone(),
-            };
-            let can_open = change.is_working_copy;
-            h_flex()
-                .id(("jj-conflict", index))
-                .px_1()
-                .gap_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|style| style.bg(hover_background))
-                .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Error))
-                .child(Label::new(path.clone()).size(LabelSize::Small).truncate())
-                .on_click(cx.listener({
-                    let path = path.clone();
-                    move |this, _: &ClickEvent, window, cx| {
-                        if can_open {
-                            this.open_file(&path, window, cx);
-                        } else {
-                            this.set_status(
-                                "Create a new change on top of the conflicted change (or edit it) to resolve this file",
-                                false,
-                                cx,
-                            );
-                        }
+                Label::new(path.to_string())
+                    .size(LabelSize::Small)
+                    .color(Color::Error)
+                    .truncate(),
+            )
+            .on_click(cx.listener({
+                let path = path.to_string();
+                move |this, _: &ClickEvent, window, cx| {
+                    if can_open {
+                        this.open_file(&path, window, cx);
+                    } else {
+                        this.set_status(
+                            "Create a new change on top of the conflicted change (or edit it) to resolve this file",
+                            false,
+                            cx,
+                        );
                     }
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.deploy_file_menu(file.clone(), true, event.position, window, cx)
-                    }),
-                )
-        })
-        .collect::<Vec<_>>();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.deploy_file_menu(file.clone(), true, event.position, window, cx)
+                }),
+            )
+            .into_any_element()
+    }
 
-        let file_rows = details
-            .details
-            .files
-            .iter()
-            .enumerate()
-            .map(|(index, file)| {
-                let status_color = match file.status {
-                    FileStatus::Added => colors.green,
-                    FileStatus::Removed => colors.red,
-                    FileStatus::Renamed | FileStatus::Copied => colors.cyan,
-                    FileStatus::Modified => colors.blue,
-                };
-                let label = if file.source_path != file.path {
-                    format!("{} → {}", file.source_path, file.path)
-                } else {
-                    file.path.clone()
-                };
-                let dragged = DraggedFile {
-                    commit_id: commit_id.clone(),
-                    path: file.path.clone(),
-                };
-                h_flex()
-                    .id(("jj-file", index))
-                    .px_1()
-                    .gap_2()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hover_background))
-                    .child(
-                        div()
-                            .font_buffer(cx)
-                            .text_ui_sm(cx)
-                            .text_color(status_color)
-                            .child(file.status.letter()),
-                    )
-                    .child(Label::new(label).size(LabelSize::Small).truncate())
-                    .when(mutable, |this| {
-                        this.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                    })
-                    .on_click(cx.listener({
-                        let file = file.clone();
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.open_diff(file.clone(), window, cx)
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener({
-                            let file = file.clone();
-                            move |this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.deploy_file_menu(
-                                    file.clone(),
-                                    false,
-                                    event.position,
-                                    window,
-                                    cx,
-                                )
-                            }
-                        }),
-                    )
-            })
-            .collect::<Vec<_>>();
-
+    fn render_description_pane(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.editing_description {
+            return None;
+        }
+        let change = self.selected_change()?;
+        let can_save = self.description_is_dirty(cx) && self.operation.is_none();
         Some(
             v_flex()
-                .id("jj-details")
                 .flex_none()
-                .max_h(px(420.))
-                .overflow_y_scroll()
                 .p_2()
-                .gap_2()
+                .gap_1()
                 .border_t_1()
                 .border_color(cx.theme().colors().border)
-                .child(header)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Label::new("Description").size(LabelSize::Small))
+                        .child(
+                            Label::new(change.short_change_id())
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("jj-description-cancel", "Cancel")
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.close_description_editor(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("jj-description-save", "Save")
+                                .label_size(LabelSize::Small)
+                                .style(ButtonStyle::Filled)
+                                .disabled(!can_save)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.describe_selected(cx);
+                                    window.focus(&this.focus_handle, cx);
+                                })),
+                        ),
+                )
                 .child(
                     div()
                         .p_1()
@@ -2514,26 +2846,7 @@ impl JjPanel {
                         .border_1()
                         .border_color(cx.theme().colors().border_variant)
                         .child(self.description_editor.clone()),
-                )
-                .child(describe)
-                .when(!conflicted.is_empty(), |this| {
-                    this.child(
-                        Label::new(format!("Conflicts ({})", conflicted.len()))
-                            .size(LabelSize::Small)
-                            .color(Color::Error),
-                    )
-                    .children(conflict_rows)
-                })
-                .child(
-                    Label::new(if details.details.files.is_empty() {
-                        "No file changes".to_string()
-                    } else {
-                        format!("Files ({})", details.details.files.len())
-                    })
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-                )
-                .children(file_rows),
+                ),
         )
     }
 
@@ -2569,11 +2882,321 @@ impl JjPanel {
     }
 }
 
+const ROW_HEIGHT: f32 = 26.;
+const LANE_CELL_WIDTH: f32 = 10.;
+const GRAPH_LINE_WIDTH: f32 = 2.;
+const NODE_SIZE: f32 = 12.;
+const CORNER_RADIUS: f32 = 5.;
+const DISCLOSURE_WIDTH: f32 = 12.;
+
+#[derive(Clone, Copy)]
+enum VisibleRowKind {
+    Graph(usize),
+    Conflict(usize),
+    File(usize),
+    Placeholder(&'static str),
+}
+
+struct VisibleRow {
+    kind: VisibleRowKind,
+    gutter: Vec<char>,
+    /// Text jj prints after the graph on edge rows, such as "(elided revisions)".
+    text: String,
+}
+
+struct RowContext<'a> {
+    index: usize,
+    gutter: &'a [char],
+    previous: Option<&'a [char]>,
+    next: Option<&'a [char]>,
+    style: &'a GraphStyle,
+}
+
+struct GraphStyle {
+    line: Hsla,
+    accent: Hsla,
+    error: Hsla,
+    muted: Hsla,
+    change_id: Hsla,
+    panel: Hsla,
+    hover: Hsla,
+    selected: Hsla,
+    drop: Hsla,
+    chip: Hsla,
+}
+
+impl GraphStyle {
+    fn new(cx: &App) -> Self {
+        let colors = cx.theme().colors();
+        Self {
+            line: colors.text_muted.opacity(0.6),
+            accent: colors.text_accent,
+            error: cx.theme().status().error,
+            muted: colors.text_muted,
+            change_id: colors.terminal_ansi_magenta,
+            panel: colors.panel_background,
+            hover: colors.ghost_element_hover,
+            selected: colors.ghost_element_selected,
+            drop: colors.drop_target_background,
+            chip: colors.element_background,
+        }
+    }
+}
+
+struct NodeStyle {
+    fill: Hsla,
+    border: Hsla,
+}
+
+fn node_style(change: &jj::Change, style: &GraphStyle) -> NodeStyle {
+    if change.has_conflict {
+        NodeStyle {
+            fill: style.error.opacity(0.35),
+            border: style.error,
+        }
+    } else if change.is_working_copy {
+        NodeStyle {
+            fill: style.accent,
+            border: style.accent,
+        }
+    } else if change.is_immutable {
+        NodeStyle {
+            fill: style.line,
+            border: style.line,
+        }
+    } else {
+        NodeStyle {
+            fill: style.panel,
+            border: style.line,
+        }
+    }
+}
+
 fn is_graph_node(character: char) -> bool {
-    matches!(
-        character,
-        '@' | '○' | '◆' | '×' | '◉' | '●' | '◌' | '◇' | '~'
-    )
+    matches!(character, '@' | '○' | '◆' | '×' | '◉' | '●' | '◌' | '◇')
+}
+
+/// Which sides of a cell a jj graph character connects to: up, down, left and right.
+fn segments(character: char) -> [bool; 4] {
+    match character {
+        '│' => [true, true, false, false],
+        '─' => [false, false, true, true],
+        '╮' | '┐' => [false, true, true, false],
+        '╭' | '┌' => [false, true, false, true],
+        '╯' | '┘' => [true, false, true, false],
+        '╰' | '└' => [true, false, false, true],
+        '├' => [true, true, false, true],
+        '┤' => [true, true, true, false],
+        '┬' => [false, true, true, true],
+        '┴' => [true, false, true, true],
+        '┼' => [true, true, true, true],
+        '~' => [true, false, false, false],
+        _ => [false; 4],
+    }
+}
+
+fn is_graph_character(character: char) -> bool {
+    is_graph_node(character) || segments(character).contains(&true)
+}
+
+/// Splits a jj graph line into its gutter cells and any text jj printed after the graph.
+fn split_gutter(line: &str) -> (Vec<char>, String) {
+    let mut gutter = Vec::new();
+    let mut text_start = line.len();
+    for (offset, character) in line.char_indices() {
+        if character == ' ' || is_graph_character(character) {
+            gutter.push(character);
+        } else {
+            text_start = offset;
+            break;
+        }
+    }
+    while gutter.last() == Some(&' ') {
+        gutter.pop();
+    }
+    (gutter, line[text_start..].trim().to_string())
+}
+
+/// The gutter for rows listed beneath a change: every edge that continues downward from the
+/// change's row, including the change's own edge to its parents.
+fn continuation_gutter(gutter: &[char], has_parents: bool) -> Vec<char> {
+    gutter
+        .iter()
+        .map(|&character| {
+            let continues = if is_graph_node(character) {
+                has_parents
+            } else {
+                segments(character)[1]
+            };
+            if continues { '│' } else { ' ' }
+        })
+        .collect()
+}
+
+/// Draws jj's graph as lines and circles so edges stay connected at any row height.
+fn render_gutter(context: &RowContext, node: Option<NodeStyle>) -> Div {
+    let style = context.style;
+    let center = LANE_CELL_WIDTH / 2.;
+    let half = GRAPH_LINE_WIDTH / 2.;
+    let middle = ROW_HEIGHT / 2.;
+    let neighbor_connects = |cells: Option<&[char]>, column: usize, side: usize| {
+        cells
+            .and_then(|cells| cells.get(column))
+            .is_some_and(|&character| is_graph_node(character) || segments(character)[side])
+    };
+    let mut gutter = h_flex().flex_none().h_full();
+    for (column, &character) in context.gutter.iter().enumerate() {
+        let mut cell = div().relative().flex_none().w(px(LANE_CELL_WIDTH)).h_full();
+        let line = || div().absolute().bg(style.line);
+        let corner = || div().absolute().border_color(style.line);
+        let is_node = is_graph_node(character);
+        let [up, down, left, right] = if is_node {
+            [
+                neighbor_connects(context.previous, column, 1),
+                neighbor_connects(context.next, column, 0),
+                false,
+                false,
+            ]
+        } else {
+            segments(character)
+        };
+        match character {
+            '╮' => {
+                cell = cell.child(
+                    corner()
+                        .left_0()
+                        .w(px(center + half))
+                        .top(px(middle - half))
+                        .bottom_0()
+                        .border_t_2()
+                        .border_r_2()
+                        .rounded_tr(px(CORNER_RADIUS)),
+                )
+            }
+            '╭' => {
+                cell = cell.child(
+                    corner()
+                        .left(px(center - half))
+                        .right_0()
+                        .top(px(middle - half))
+                        .bottom_0()
+                        .border_t_2()
+                        .border_l_2()
+                        .rounded_tl(px(CORNER_RADIUS)),
+                )
+            }
+            '╯' => {
+                cell = cell.child(
+                    corner()
+                        .left_0()
+                        .w(px(center + half))
+                        .top_0()
+                        .h(px(middle + half))
+                        .border_b_2()
+                        .border_r_2()
+                        .rounded_br(px(CORNER_RADIUS)),
+                )
+            }
+            '╰' => {
+                cell = cell.child(
+                    corner()
+                        .left(px(center - half))
+                        .right_0()
+                        .top_0()
+                        .h(px(middle + half))
+                        .border_b_2()
+                        .border_l_2()
+                        .rounded_bl(px(CORNER_RADIUS)),
+                )
+            }
+            _ => {
+                let vertical = line().left(px(center - half)).w(px(GRAPH_LINE_WIDTH));
+                match (up, down) {
+                    (true, true) => cell = cell.child(vertical.top_0().bottom_0()),
+                    (true, false) => cell = cell.child(vertical.top_0().h(px(middle + half))),
+                    (false, true) => cell = cell.child(vertical.top(px(middle - half)).bottom_0()),
+                    (false, false) => {}
+                }
+                let horizontal = || line().top(px(middle - half)).h(px(GRAPH_LINE_WIDTH));
+                if left {
+                    cell = cell.child(horizontal().left_0().w(px(center + half)));
+                }
+                if right {
+                    cell = cell.child(horizontal().left(px(center - half)).right_0());
+                }
+            }
+        }
+        if is_node && let Some(node) = &node {
+            cell = cell.child(
+                div()
+                    .absolute()
+                    .left(px(center - NODE_SIZE / 2.))
+                    .top(px(middle - NODE_SIZE / 2.))
+                    .size(px(NODE_SIZE))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(node.border)
+                    .bg(node.fill),
+            );
+        }
+        gutter = gutter.child(cell);
+    }
+    gutter
+}
+
+fn pill(icon: Option<IconName>, label: SharedString, color: Hsla) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .gap_0p5()
+        .px_1p5()
+        .rounded_full()
+        .bg(color.opacity(0.2))
+        .children(icon.map(|icon| {
+            Icon::new(icon)
+                .size(IconSize::XSmall)
+                .color(Color::Custom(color))
+        }))
+        .child(
+            Label::new(label)
+                .size(LabelSize::XSmall)
+                .color(Color::Custom(color)),
+        )
+}
+
+/// The change id shortened like jj's own short ids, with the unique prefix highlighted.
+fn change_id_chip(change: &jj::Change, style: &GraphStyle, cx: &App) -> impl IntoElement {
+    let prefix = &change.change_id_prefix;
+    let rest_length = 3usize
+        .saturating_sub(prefix.len())
+        .min(change.change_id_rest.len());
+    let rest = change.change_id_rest.get(..rest_length).unwrap_or_default();
+    div()
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .bg(style.chip)
+        .font_buffer(cx)
+        .text_ui_xs(cx)
+        .child(StyledText::new(format!("{prefix}{rest}")).with_highlights([
+            (0..prefix.len(), highlight(style.change_id, true)),
+            (
+                prefix.len()..prefix.len() + rest.len(),
+                highlight(style.muted, false),
+            ),
+        ]))
+}
+
+fn hover_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    tooltip: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> IconButton {
+    IconButton::new(id, icon)
+        .icon_size(IconSize::Small)
+        .style(ButtonStyle::Filled)
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(on_click)
 }
 
 fn highlight(color: Hsla, bold: bool) -> HighlightStyle {
@@ -2581,55 +3204,6 @@ fn highlight(color: Hsla, bold: bool) -> HighlightStyle {
         color: Some(color),
         font_weight: bold.then_some(FontWeight::BOLD),
         ..HighlightStyle::default()
-    }
-}
-
-#[derive(Default)]
-struct StyledLine {
-    text: String,
-    highlights: Vec<(Range<usize>, HighlightStyle)>,
-}
-
-impl StyledLine {
-    fn push(&mut self, text: &str, color: Hsla, bold: bool) {
-        if text.is_empty() {
-            return;
-        }
-        let start = self.text.len();
-        self.text.push_str(text);
-        self.highlights
-            .push((start..self.text.len(), highlight(color, bold)));
-    }
-
-    fn finish(self) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
-        (self.text, self.highlights)
-    }
-}
-
-struct GraphColors {
-    text: Hsla,
-    muted: Hsla,
-    magenta: Hsla,
-    blue: Hsla,
-    yellow: Hsla,
-    cyan: Hsla,
-    green: Hsla,
-    red: Hsla,
-}
-
-impl GraphColors {
-    fn new(cx: &App) -> Self {
-        let colors = cx.theme().colors();
-        Self {
-            text: colors.text,
-            muted: colors.text_muted,
-            magenta: colors.terminal_ansi_magenta,
-            blue: colors.terminal_ansi_blue,
-            yellow: colors.terminal_ansi_yellow,
-            cyan: colors.terminal_ansi_cyan,
-            green: colors.terminal_ansi_green,
-            red: colors.terminal_ansi_red,
-        }
     }
 }
 
@@ -2729,7 +3303,7 @@ impl Render for JjPanel {
             v_flex()
                 .size_full()
                 .child(div().flex_1().min_h_0().child(self.render_graph(cx)))
-                .children(self.render_details(cx))
+                .children(self.render_description_pane(cx))
                 .into_any_element()
         } else {
             self.render_message(cx)

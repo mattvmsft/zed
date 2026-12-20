@@ -15,19 +15,11 @@ Because it uses your own `jj`, the panel follows your jj configuration, revset a
 
 ## The Change Graph {#change-graph}
 
-The graph shows the same changes and edges as `jj log`, drawn with jj's graph symbols:
+The graph shows the same changes and edges as `jj log`, one row per change.
+The working-copy change has a filled node and a **You are here** label, immutable changes such as trunk have solid gray nodes, and changes with unresolved conflicts have red nodes and a warning icon.
 
-| Symbol | Meaning                                     |
-| ------ | ------------------------------------------- |
-| `@`    | The working-copy change                     |
-| `○`    | A mutable change                            |
-| `◆`    | An immutable change, such as trunk          |
-| `×`    | A change that contains unresolved conflicts |
-| `~`    | Elided changes                              |
-
-Each change shows its change ID (with the unique prefix in bold), author, age, bookmarks, tags, and commit ID, followed by its description.
-Empty changes are marked `(empty)`.
-Conflicted and divergent changes are labeled in red.
+Each row shows the change's bookmarks and tags, the first line of its description, how long ago it was authored, and its short change ID (with the unique prefix highlighted).
+Divergent changes are labeled in red.
 
 To show a different set of changes, click the revset button in the toolbar and enter a [revset](https://jj-vcs.github.io/jj/latest/revsets/).
 Leave the revset empty to return to jj's default log.
@@ -36,13 +28,16 @@ The graph refreshes when files in your project change and whenever any `jj` comm
 
 ## Working with Changes {#working-with-changes}
 
-Select a change to see its description and the files it modifies.
+Select a change to list the files it modifies beneath it. Click the chevron to collapse or expand the list.
 Click a file to open its diff.
 In the working-copy change, the right side of the diff is the file itself, so you can edit it there.
 
+Hover over a change to show buttons for **Squash into Parent**, **New Change on Top**, **Edit Change**, and **Edit Description**.
+Hover over a file to show buttons for **Move to Parent**, **Discard Changes…**, and, in the working-copy change, **Open File**.
+
 - **Edit a change:** Double-click it, or press `Enter`, to make it the working-copy change (`jj edit`).
-- **New change:** Use the `+` toolbar button or **New on Top** to start a new change on the selected one. The context menu can also insert a new change before or after it.
-- **Describe:** Edit the description below the graph and click **Describe**.
+- **New change:** Use the `+` toolbar button or **New Change on Top** to start a new change on the selected one. The context menu can also insert a new change before or after it.
+- **Describe:** Right-click a change and choose **Edit Description…**, or click **Describe** on a change without a description. Edit the description below the graph and click **Save**.
 - **Rebase:** Drag a change onto another change to rebase it together with its descendants onto that change. Hold `Alt` while dropping to move only that change and insert it after the target.
 - **Rebase onto trunk:** Right-click a change and choose **Rebase onto Trunk**.
 - **Squash:** Right-click a change and choose **Squash into Parent**, or choose **Squash Working Copy into This** to fold the working-copy change into it. Both descriptions are kept.
