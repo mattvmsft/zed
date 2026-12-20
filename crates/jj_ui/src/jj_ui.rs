@@ -15,11 +15,11 @@ use fs::Fs;
 use futures::StreamExt as _;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
-    AbsoluteLength, Action, AnyElement, ClickEvent, ClipboardItem, DismissEvent, Entity,
-    EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyContext,
-    MouseButton, MouseDownEvent, Point, PromptLevel, Render, ScrollStrategy, StyledText,
-    Subscription, Task, UniformListScrollHandle, WeakEntity, actions, anchored, deferred,
-    uniform_list,
+    Action, AnyElement, Bounds, ClickEvent, ClipboardItem, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyContext, MouseButton,
+    MouseDownEvent, PathBuilder, Pixels, Point, PromptLevel, Render, ScrollStrategy, StyledText,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, actions, anchored, canvas, deferred,
+    point, uniform_list,
 };
 use jj::{ChangeDetails, FileChange, FileStatus, GraphRowKind, LogGraph, Trunk};
 use project::{
@@ -2916,7 +2916,6 @@ const ROW_HEIGHT: f32 = 26.;
 const LANE_CELL_WIDTH: f32 = 7.;
 const GRAPH_LINE_WIDTH: f32 = 3.;
 const NODE_SIZE: f32 = 14.;
-const CORNER_RADIUS: f32 = 5.;
 const DISCLOSURE_WIDTH: f32 = 12.;
 
 #[derive(Clone, Copy)]
@@ -3063,101 +3062,182 @@ fn continuation_gutter(gutter: &[char], has_parents: bool) -> Vec<char> {
         .collect()
 }
 
-/// Draws jj's graph as lines and circles so edges stay connected at any row height.
-fn render_gutter(context: &RowContext, node: Option<NodeStyle>) -> Div {
-    let style = context.style;
-    let center = LANE_CELL_WIDTH / 2.;
-    let half = GRAPH_LINE_WIDTH / 2.;
-    let middle = ROW_HEIGHT / 2.;
-    let neighbor_connects = |cells: Option<&[char]>, column: usize, side: usize| {
-        cells
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinePosition {
+    Top,
+    Middle,
+    Bottom,
+}
+
+/// One edge within a graph row, between a lane at the row's top, middle (a node) or bottom.
+/// Edges that change lanes are drawn as S-curves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GraphSegment {
+    from: (usize, LinePosition),
+    to: (usize, LinePosition),
+}
+
+/// Converts one row of jj's box-drawing graph into lane-to-lane edges. Characters joined by
+/// horizontal strokes (for example `├─╮` or `╭─┤`) form one junction: every lane entering it
+/// from above connects to every lane leaving it below, so jj's square corners become curves.
+fn gutter_segments(
+    cells: &[char],
+    previous: Option<&[char]>,
+    next: Option<&[char]>,
+) -> Vec<GraphSegment> {
+    use LinePosition::{Bottom, Middle, Top};
+    let neighbor_connects = |neighbor: Option<&[char]>, column: usize, side: usize| {
+        neighbor
             .and_then(|cells| cells.get(column))
             .is_some_and(|&character| is_graph_node(character) || segments(character)[side])
     };
-    let mut gutter = h_flex().flex_none().h_full();
-    for (column, &character) in context.gutter.iter().enumerate() {
-        let mut cell = div().relative().flex_none().w(px(LANE_CELL_WIDTH)).h_full();
-        let line = || div().absolute().bg(style.line);
-        let corner = || div().absolute().border_color(style.line);
-        let is_node = is_graph_node(character);
-        let [up, down, left, right] = if is_node {
-            [
-                neighbor_connects(context.previous, column, 1),
-                neighbor_connects(context.next, column, 0),
-                false,
-                false,
-            ]
-        } else {
-            segments(character)
-        };
-        match character {
-            '╮' => {
-                cell = cell.child(
-                    corner()
-                        .left_0()
-                        .w(px(center + half))
-                        .top(px(middle - half))
-                        .bottom_0()
-                        .map(|corner| line_border(corner, [true, true, false, false]))
-                        .rounded_tr(px(CORNER_RADIUS)),
-                )
-            }
-            '╭' => {
-                cell = cell.child(
-                    corner()
-                        .left(px(center - half))
-                        .right_0()
-                        .top(px(middle - half))
-                        .bottom_0()
-                        .map(|corner| line_border(corner, [true, false, false, true]))
-                        .rounded_tl(px(CORNER_RADIUS)),
-                )
-            }
-            '╯' => {
-                cell = cell.child(
-                    corner()
-                        .left_0()
-                        .w(px(center + half))
-                        .top_0()
-                        .h(px(middle + half))
-                        .map(|corner| line_border(corner, [false, true, true, false]))
-                        .rounded_br(px(CORNER_RADIUS)),
-                )
-            }
-            '╰' => {
-                cell = cell.child(
-                    corner()
-                        .left(px(center - half))
-                        .right_0()
-                        .top_0()
-                        .h(px(middle + half))
-                        .map(|corner| line_border(corner, [false, false, true, true]))
-                        .rounded_bl(px(CORNER_RADIUS)),
-                )
-            }
-            _ => {
-                let vertical = line().left(px(center - half)).w(px(GRAPH_LINE_WIDTH));
-                match (up, down) {
-                    (true, true) => cell = cell.child(vertical.top_0().bottom_0()),
-                    (true, false) => cell = cell.child(vertical.top_0().h(px(middle + half))),
-                    (false, true) => cell = cell.child(vertical.top(px(middle - half)).bottom_0()),
-                    (false, false) => {}
+    let joined = |left: char, right: char| {
+        (segments(left)[3] && (segments(right)[2] || is_graph_node(right)))
+            || (is_graph_node(left) && segments(right)[2])
+    };
+    let segment = |from, to| GraphSegment { from, to };
+
+    let mut result = Vec::new();
+    let mut start = 0;
+    while start < cells.len() {
+        let mut end = start + 1;
+        while end < cells.len() && joined(cells[end - 1], cells[end]) {
+            end += 1;
+        }
+        let group = start..end;
+        start = end;
+
+        let mut tops = Vec::new();
+        let mut bottoms = Vec::new();
+        let mut nodes = Vec::new();
+        for column in group.clone() {
+            let character = cells[column];
+            if is_graph_node(character) {
+                nodes.push(column);
+                if neighbor_connects(previous, column, 1) {
+                    result.push(segment((column, Top), (column, Middle)));
                 }
-                let horizontal = || line().top(px(middle - half)).h(px(GRAPH_LINE_WIDTH));
-                if left {
-                    cell = cell.child(horizontal().left_0().w(px(center + half)));
+                if neighbor_connects(next, column, 0) {
+                    result.push(segment((column, Middle), (column, Bottom)));
                 }
-                if right {
-                    cell = cell.child(horizontal().left(px(center - half)).right_0());
+            } else {
+                let [up, down, _, _] = segments(character);
+                if up {
+                    tops.push(column);
+                }
+                if down {
+                    bottoms.push(column);
                 }
             }
         }
-        if is_node && let Some(node) = &node {
-            cell = cell.child(
+
+        for &node in &nodes {
+            result.extend(
+                tops.iter()
+                    .filter(|&&top| top != node)
+                    .map(|&top| segment((top, Top), (node, Middle))),
+            );
+            result.extend(
+                bottoms
+                    .iter()
+                    .filter(|&&bottom| bottom != node)
+                    .map(|&bottom| segment((node, Middle), (bottom, Bottom))),
+            );
+        }
+        if !nodes.is_empty() {
+            continue;
+        }
+        if !tops.is_empty() && !bottoms.is_empty() {
+            for &top in &tops {
+                for &bottom in &bottoms {
+                    result.push(segment((top, Top), (bottom, Bottom)));
+                }
+            }
+        } else {
+            // Lanes that only end (or only start) here, such as `~` or a lone `╰─╯`.
+            for &top in &tops {
+                result.push(segment((top, Top), (top, Middle)));
+            }
+            for &bottom in &bottoms {
+                result.push(segment((bottom, Middle), (bottom, Bottom)));
+            }
+            if group.len() > 1 {
+                result.push(segment((group.start, Middle), (group.end - 1, Middle)));
+            }
+        }
+    }
+    result
+}
+
+fn paint_segments(
+    bounds: Bounds<Pixels>,
+    graph_segments: &[GraphSegment],
+    color: Hsla,
+    window: &mut Window,
+) {
+    if graph_segments.is_empty() {
+        return;
+    }
+    let position = |(column, line_position): (usize, LinePosition)| {
+        point(
+            bounds.origin.x + px((column as f32 + 0.5) * LANE_CELL_WIDTH),
+            bounds.origin.y
+                + match line_position {
+                    LinePosition::Top => px(0.),
+                    LinePosition::Middle => bounds.size.height / 2.,
+                    LinePosition::Bottom => bounds.size.height,
+                },
+        )
+    };
+    let mut builder = PathBuilder::stroke(px(GRAPH_LINE_WIDTH));
+    for graph_segment in graph_segments {
+        let from = position(graph_segment.from);
+        let to = position(graph_segment.to);
+        builder.move_to(from);
+        if from.x == to.x || from.y == to.y {
+            builder.line_to(to);
+        } else {
+            let middle = (from.y + to.y) / 2.;
+            builder.cubic_bezier_to(to, point(from.x, middle), point(to.x, middle));
+        }
+    }
+    match builder.build() {
+        Ok(path) => window.paint_path(path, color),
+        Err(error) => log::error!("failed to build jj graph path: {error:?}"),
+    }
+}
+
+/// Draws a row of jj's graph as smooth lines, with circles for change nodes.
+fn render_gutter(context: &RowContext, node: Option<NodeStyle>) -> Div {
+    let graph_segments = gutter_segments(context.gutter, context.previous, context.next);
+    let color = context.style.line;
+    let mut gutter = div()
+        .relative()
+        .flex_none()
+        .w(px(context.gutter.len() as f32 * LANE_CELL_WIDTH))
+        .h_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| paint_segments(bounds, &graph_segments, color, window),
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+    if let Some(node) = node {
+        for (column, _) in context
+            .gutter
+            .iter()
+            .enumerate()
+            .filter(|(_, character)| is_graph_node(**character))
+        {
+            gutter = gutter.child(
                 div()
                     .absolute()
-                    .left(px(center - NODE_SIZE / 2.))
-                    .top(px(middle - NODE_SIZE / 2.))
+                    .left(px((column as f32 + 0.5) * LANE_CELL_WIDTH - NODE_SIZE / 2.))
+                    .top(px((ROW_HEIGHT - NODE_SIZE) / 2.))
                     .size(px(NODE_SIZE))
                     .rounded_full()
                     .border_2()
@@ -3165,22 +3245,8 @@ fn render_gutter(context: &RowContext, node: Option<NodeStyle>) -> Div {
                     .bg(node.fill),
             );
         }
-        gutter = gutter.child(cell);
     }
     gutter
-}
-
-/// Gives a rounded corner piece the same thickness as straight graph lines, which the fixed
-/// `border_*_2` helpers can't express. Sides are top, right, bottom and left.
-fn line_border(mut corner: Div, sides: [bool; 4]) -> Div {
-    let width: AbsoluteLength = px(GRAPH_LINE_WIDTH).into();
-    let widths = &mut corner.style().border_widths;
-    let [top, right, bottom, left] = sides;
-    widths.top = top.then_some(width);
-    widths.right = right.then_some(width);
-    widths.bottom = bottom.then_some(width);
-    widths.left = left.then_some(width);
-    corner
 }
 
 /// Colors workspaces by their position among all workspace names in the graph, so up to the
@@ -3453,6 +3519,48 @@ impl Panel for JjPanel {
 mod tests {
     use super::*;
 
+    fn row_segments(row: &str, previous: &str, next: &str) -> Vec<GraphSegment> {
+        let chars = |text: &str| text.chars().collect::<Vec<_>>();
+        let (previous, next) = (chars(previous), chars(next));
+        gutter_segments(&chars(row), Some(&previous), Some(&next))
+    }
+
+    #[test]
+    fn turns_jj_junctions_into_lane_to_lane_curves() {
+        use LinePosition::{Bottom, Middle, Top};
+        let segment = |from, to| GraphSegment { from, to };
+
+        // A branch: lane 0 continues and also forks into lane 2 below.
+        assert_eq!(
+            row_segments("├─╮", "○", "│ │"),
+            vec![
+                segment((0, Top), (0, Bottom)),
+                segment((0, Top), (2, Bottom)),
+            ]
+        );
+        // A merge: lane 2 curves back into lane 0.
+        assert_eq!(
+            row_segments("├─╯", "│ ○", "○"),
+            vec![
+                segment((0, Top), (0, Bottom)),
+                segment((2, Top), (0, Bottom)),
+            ]
+        );
+        // A node only connects to the lanes above and below that actually reach it.
+        assert_eq!(
+            row_segments("│ ○", "│ │", "├─╯"),
+            vec![
+                segment((0, Top), (0, Bottom)),
+                segment((2, Top), (2, Middle)),
+                segment((2, Middle), (2, Bottom)),
+            ]
+        );
+        assert_eq!(row_segments("○", "", ""), Vec::<GraphSegment>::new());
+        assert_eq!(
+            row_segments("~", "│", ""),
+            vec![segment((0, Top), (0, Middle))]
+        );
+    }
     #[test]
     fn summarizes_the_first_meaningful_line() {
         assert_eq!(
