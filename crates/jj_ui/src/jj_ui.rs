@@ -15,10 +15,11 @@ use fs::Fs;
 use futures::StreamExt as _;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
-    Action, AnyElement, ClickEvent, ClipboardItem, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, HighlightStyle, Hsla, KeyContext, MouseButton, MouseDownEvent, Point,
-    PromptLevel, Render, ScrollStrategy, StyledText, Subscription, Task, UniformListScrollHandle,
-    WeakEntity, actions, anchored, deferred, uniform_list,
+    AbsoluteLength, Action, AnyElement, ClickEvent, ClipboardItem, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyContext,
+    MouseButton, MouseDownEvent, Point, PromptLevel, Render, ScrollStrategy, StyledText,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, actions, anchored, deferred,
+    uniform_list,
 };
 use jj::{ChangeDetails, FileChange, FileStatus, GraphRowKind, LogGraph, Trunk};
 use project::{
@@ -2515,6 +2516,22 @@ impl JjPanel {
                     .iter()
                     .map(|tag| pill(None, tag.clone().into(), style.change_id)),
             )
+            .children({
+                let workspaces: Vec<&str> = change.working_copies.split_whitespace().collect();
+                // The current workspace is already marked "You are here".
+                let show = !change.is_working_copy || workspaces.len() > 1;
+                workspaces
+                    .into_iter()
+                    .filter(move |_| show)
+                    .map(|workspace| {
+                        let name = workspace.trim_end_matches('@');
+                        pill(
+                            Some(IconName::GitWorktree),
+                            format!("workspace: {name}").into(),
+                            style.workspace,
+                        )
+                    })
+            })
             .child(title)
             .when(change.is_divergent, |this| {
                 this.child(
@@ -2883,9 +2900,9 @@ impl JjPanel {
 }
 
 const ROW_HEIGHT: f32 = 26.;
-const LANE_CELL_WIDTH: f32 = 10.;
-const GRAPH_LINE_WIDTH: f32 = 2.;
-const NODE_SIZE: f32 = 12.;
+const LANE_CELL_WIDTH: f32 = 7.;
+const GRAPH_LINE_WIDTH: f32 = 3.;
+const NODE_SIZE: f32 = 14.;
 const CORNER_RADIUS: f32 = 5.;
 const DISCLOSURE_WIDTH: f32 = 12.;
 
@@ -2918,6 +2935,7 @@ struct GraphStyle {
     error: Hsla,
     muted: Hsla,
     change_id: Hsla,
+    workspace: Hsla,
     panel: Hsla,
     hover: Hsla,
     selected: Hsla,
@@ -2929,11 +2947,12 @@ impl GraphStyle {
     fn new(cx: &App) -> Self {
         let colors = cx.theme().colors();
         Self {
-            line: colors.text_muted.opacity(0.6),
+            line: colors.text_muted,
             accent: colors.text_accent,
             error: cx.theme().status().error,
             muted: colors.text_muted,
             change_id: colors.terminal_ansi_magenta,
+            workspace: colors.terminal_ansi_green,
             panel: colors.panel_background,
             hover: colors.ghost_element_hover,
             selected: colors.ghost_element_selected,
@@ -3068,8 +3087,7 @@ fn render_gutter(context: &RowContext, node: Option<NodeStyle>) -> Div {
                         .w(px(center + half))
                         .top(px(middle - half))
                         .bottom_0()
-                        .border_t_2()
-                        .border_r_2()
+                        .map(|corner| line_border(corner, [true, true, false, false]))
                         .rounded_tr(px(CORNER_RADIUS)),
                 )
             }
@@ -3080,8 +3098,7 @@ fn render_gutter(context: &RowContext, node: Option<NodeStyle>) -> Div {
                         .right_0()
                         .top(px(middle - half))
                         .bottom_0()
-                        .border_t_2()
-                        .border_l_2()
+                        .map(|corner| line_border(corner, [true, false, false, true]))
                         .rounded_tl(px(CORNER_RADIUS)),
                 )
             }
@@ -3092,8 +3109,7 @@ fn render_gutter(context: &RowContext, node: Option<NodeStyle>) -> Div {
                         .w(px(center + half))
                         .top_0()
                         .h(px(middle + half))
-                        .border_b_2()
-                        .border_r_2()
+                        .map(|corner| line_border(corner, [false, true, true, false]))
                         .rounded_br(px(CORNER_RADIUS)),
                 )
             }
@@ -3104,8 +3120,7 @@ fn render_gutter(context: &RowContext, node: Option<NodeStyle>) -> Div {
                         .right_0()
                         .top_0()
                         .h(px(middle + half))
-                        .border_b_2()
-                        .border_l_2()
+                        .map(|corner| line_border(corner, [false, false, true, true]))
                         .rounded_bl(px(CORNER_RADIUS)),
                 )
             }
@@ -3142,6 +3157,19 @@ fn render_gutter(context: &RowContext, node: Option<NodeStyle>) -> Div {
         gutter = gutter.child(cell);
     }
     gutter
+}
+
+/// Gives a rounded corner piece the same thickness as straight graph lines, which the fixed
+/// `border_*_2` helpers can't express. Sides are top, right, bottom and left.
+fn line_border(mut corner: Div, sides: [bool; 4]) -> Div {
+    let width: AbsoluteLength = px(GRAPH_LINE_WIDTH).into();
+    let widths = &mut corner.style().border_widths;
+    let [top, right, bottom, left] = sides;
+    widths.top = top.then_some(width);
+    widths.right = right.then_some(width);
+    widths.bottom = bottom.then_some(width);
+    widths.left = left.then_some(width);
+    corner
 }
 
 fn pill(icon: Option<IconName>, label: SharedString, color: Hsla) -> impl IntoElement {
