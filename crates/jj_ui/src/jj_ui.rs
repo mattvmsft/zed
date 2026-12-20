@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result};
 use db::kvp::KeyValueStore;
 use editor::{Editor, EditorEvent};
 use fs::Fs;
-use futures::StreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
@@ -29,6 +29,7 @@ use project::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -68,6 +69,10 @@ const JJ_PANEL_KEY: &str = "JjPanel";
 const JJ_BINARY: &str = "jj";
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
 const OP_HEADS_WATCH_LATENCY: Duration = Duration::from_millis(100);
+/// Each jj invocation costs ~100ms of startup, so prefetching batches many changes per process.
+const PREFETCH_BATCH_SIZE: usize = 50;
+const PREFETCH_LIMIT: usize = 1000;
+const DIFF_LOAD_CONCURRENCY: usize = 8;
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
@@ -221,6 +226,9 @@ pub struct JjPanel {
     files_collapsed: bool,
     editing_description: bool,
     details: Option<LoadedDetails>,
+    /// Details of changes in the graph, keyed by commit id. A rewritten change gets a new commit
+    /// id, so entries never go stale; they are only pruned when they leave the graph.
+    details_cache: HashMap<String, ChangeDetails>,
     description_editor: Entity<Editor>,
     loaded_description: Option<(String, String)>,
     input_editor: Entity<Editor>,
@@ -231,6 +239,7 @@ pub struct JjPanel {
     refresh_task: Task<()>,
     load_task: Task<()>,
     details_task: Task<()>,
+    prefetch_task: Task<()>,
     operation_task: Task<()>,
     watch_task: Task<()>,
     serialization_task: Task<()>,
@@ -321,6 +330,7 @@ impl JjPanel {
                 files_collapsed: false,
                 editing_description: false,
                 details: None,
+                details_cache: HashMap::default(),
                 description_editor,
                 loaded_description: None,
                 input_editor,
@@ -331,6 +341,7 @@ impl JjPanel {
                 refresh_task: Task::ready(()),
                 load_task: Task::ready(()),
                 details_task: Task::ready(()),
+                prefetch_task: Task::ready(()),
                 operation_task: Task::ready(()),
                 watch_task: Task::ready(()),
                 serialization_task: Task::ready(()),
@@ -483,6 +494,8 @@ impl JjPanel {
         if !matches!(state, RepoState::Ready { .. }) {
             self.graph = LogGraph::default();
             self.details = None;
+            self.details_cache.clear();
+            self.prefetch_task = Task::ready(());
             self.selection = None;
             self.trunk = None;
             self.watch_task = Task::ready(());
@@ -601,7 +614,16 @@ impl JjPanel {
             });
         self.graph = graph;
         self.trunk = trunk;
+        let graph_commits = self
+            .graph
+            .changes
+            .iter()
+            .map(|change| change.commit_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        self.details_cache
+            .retain(|commit_id, _| graph_commits.contains(commit_id.as_str()));
         self.load_details(cx);
+        self.prefetch_details(cx);
         cx.notify();
     }
 
@@ -714,6 +736,13 @@ impl JjPanel {
         let commit_id = change.commit_id.clone();
         let has_conflict = change.has_conflict;
         let is_immutable = change.is_immutable;
+        if let Some(details) = self.details_cache.get(&commit_id).cloned() {
+            self.details_task = Task::ready(());
+            self.show_description(&commit_id, &details.description, is_immutable, cx);
+            self.details = Some(LoadedDetails { commit_id, details });
+            cx.notify();
+            return;
+        }
         if self
             .details
             .as_ref()
@@ -724,44 +753,13 @@ impl JjPanel {
         }
         self.details_task = cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn({
-                    let commit_id = commit_id.clone();
-                    async move {
-                        let output = run_jj(
-                            root.clone(),
-                            strings(&[
-                                "log",
-                                "--no-graph",
-                                "-r",
-                                &commit_id,
-                                "-T",
-                                jj::DETAILS_TEMPLATE,
-                            ]),
-                        )
-                        .await?;
-                        let mut details = jj::parse_details(&output.stdout_text())?;
-                        if has_conflict {
-                            let output = run_jj(
-                                root,
-                                strings(&[
-                                    "file",
-                                    "list",
-                                    "-r",
-                                    &commit_id,
-                                    "-T",
-                                    jj::CONFLICTED_FILES_TEMPLATE,
-                                ]),
-                            )
-                            .await?;
-                            details.conflicted_paths = jj::parse_path_list(&output.stdout_text());
-                        }
-                        anyhow::Ok(details)
-                    }
-                })
+                .background_spawn(fetch_details(root, commit_id.clone(), has_conflict))
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(details) => {
                     this.show_description(&commit_id, &details.description, is_immutable, cx);
+                    this.details_cache
+                        .insert(commit_id.clone(), details.clone());
                     this.details = Some(LoadedDetails { commit_id, details });
                     cx.notify();
                 }
@@ -772,6 +770,68 @@ impl JjPanel {
             })
             .ok();
         });
+    }
+
+    /// Loads the file lists of the changes in the graph in the background, top rows first and in
+    /// batches of one jj invocation each, so expanding a change or opening its diff rarely waits.
+    fn prefetch_details(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root() else {
+            self.prefetch_task = Task::ready(());
+            return;
+        };
+        let pending = self
+            .graph
+            .changes
+            .iter()
+            .filter(|change| !change.is_root && !self.details_cache.contains_key(&change.commit_id))
+            .take(PREFETCH_LIMIT)
+            .map(|change| (change.commit_id.clone(), change.has_conflict))
+            .collect::<Vec<_>>();
+        self.prefetch_task = cx.spawn(async move |this, cx| {
+            for batch in pending.chunks(PREFETCH_BATCH_SIZE) {
+                let batch = batch.to_vec();
+                let result = cx
+                    .background_spawn(fetch_batch_details(root.clone(), batch))
+                    .await;
+                match result {
+                    Ok(fetched) => {
+                        if this
+                            .update(cx, |this, cx| this.insert_details(fetched, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("failed to prefetch jj change details: {error:#}");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn insert_details(&mut self, fetched: Vec<(String, ChangeDetails)>, cx: &mut Context<Self>) {
+        let selected_commit = self
+            .selection
+            .as_ref()
+            .map(|selection| selection.commit_id.clone());
+        let mut selected_fetched = false;
+        for (commit_id, details) in fetched {
+            if self.change(&commit_id).is_none() {
+                continue;
+            }
+            selected_fetched |= selected_commit.as_ref() == Some(&commit_id);
+            self.details_cache.insert(commit_id, details);
+        }
+        let selected_shown = self
+            .details
+            .as_ref()
+            .is_some_and(|details| Some(&details.commit_id) == selected_commit.as_ref());
+        if selected_fetched && !selected_shown {
+            self.load_details(cx);
+        }
+        cx.notify();
     }
 
     /// Replaces the description editor's text unless the user has unsaved edits to the same
@@ -1283,6 +1343,11 @@ impl JjPanel {
         let commit_id = change.commit_id.clone();
         let parent = change.parent_commit_ids.first().cloned();
         let is_working_copy = change.is_working_copy;
+        let has_conflict = change.has_conflict;
+        let cached_files = self
+            .details_cache
+            .get(&commit_id)
+            .map(|details| details.files.clone());
         let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
@@ -1290,36 +1355,31 @@ impl JjPanel {
                     .background_spawn({
                         let commit_id = commit_id.clone();
                         async move {
-                            let output = run_jj(
-                                root.clone(),
-                                strings(&[
-                                    "log",
-                                    "--no-graph",
-                                    "-r",
-                                    &commit_id,
-                                    "-T",
-                                    jj::DETAILS_TEMPLATE,
-                                ]),
-                            )
-                            .await?;
-                            let files = jj::parse_details(&output.stdout_text())?.files;
-                            let mut pairs = Vec::with_capacity(files.len());
-                            for file in files {
-                                let paths = materialize_diff(
-                                    root.clone(),
-                                    commit_id.clone(),
-                                    parent.clone(),
-                                    file.clone(),
-                                    is_working_copy,
-                                )
-                                .await?;
-                                pairs.push((file, paths));
-                            }
-                            anyhow::Ok(pairs)
+                            let files = match cached_files {
+                                Some(files) => files,
+                                None => {
+                                    fetch_details(root.clone(), commit_id.clone(), has_conflict)
+                                        .await?
+                                        .files
+                                }
+                            };
+                            futures::stream::iter(files)
+                                .map(|file| {
+                                    materialize_diff(
+                                        root.clone(),
+                                        commit_id.clone(),
+                                        parent.clone(),
+                                        file,
+                                        is_working_copy,
+                                    )
+                                })
+                                .buffered(DIFF_LOAD_CONCURRENCY)
+                                .try_collect::<Vec<_>>()
+                                .await
                         }
                     })
                     .await?;
-                if let [(_, (old_path, new_path))] = pairs.as_slice() {
+                if let [(old_path, new_path)] = pairs.as_slice() {
                     let (old_path, new_path) = (old_path.clone(), new_path.clone());
                     cx.update(|window, cx| {
                         FileDiffView::open(old_path, new_path, None, workspace, window, cx)
@@ -1329,7 +1389,7 @@ impl JjPanel {
                 }
                 let pairs = pairs
                     .into_iter()
-                    .map(|(_, (old_path, new_path))| {
+                    .map(|(old_path, new_path)| {
                         [
                             old_path.to_string_lossy().into_owned(),
                             new_path.to_string_lossy().into_owned(),
@@ -3493,34 +3553,47 @@ async fn materialize_diff(
         .join("zed-jj-panel")
         .join(commit_id.get(..12).unwrap_or(&commit_id));
 
-    let old_content = match (&parent, file.status) {
-        (Some(parent), status) if status != FileStatus::Added => {
-            file_content(&root, parent, &file.source_path).await?
-        }
-        _ => Vec::new(),
-    };
     let old_path = directory.join("before").join(source_relative);
-    write_file(&old_path, &old_content)?;
+    if !is_materialized(&old_path) {
+        let old_content = match (&parent, file.status) {
+            (Some(parent), status) if status != FileStatus::Added => {
+                file_content(&root, parent, &file.source_path).await?
+            }
+            _ => Vec::new(),
+        };
+        write_file(&old_path, &old_content)?;
+    }
 
     let new_path = if is_working_copy && file.status != FileStatus::Removed {
         root.join(relative)
     } else {
-        let new_content = if file.status == FileStatus::Removed {
-            Vec::new()
-        } else {
-            file_content(&root, &commit_id, &file.path).await?
-        };
         let new_path = directory.join("after").join(relative);
-        write_file(&new_path, &new_content)?;
+        if !is_materialized(&new_path) {
+            let new_content = if file.status == FileStatus::Removed {
+                Vec::new()
+            } else {
+                file_content(&root, &commit_id, &file.path).await?
+            };
+            write_file(&new_path, &new_content)?;
+        }
         new_path
     };
     Ok((old_path, new_path))
+}
+
+/// Both sides are snapshots of immutable commits (the directory is keyed by commit id and
+/// [`write_file`] writes atomically), so a file that already exists can be reused.
+fn is_materialized(path: &Path) -> bool {
+    path.is_file()
 }
 
 async fn file_content(root: &Path, commit_id: &str, path: &str) -> Result<Vec<u8>> {
     let output = run_jj(
         root.to_path_buf(),
         vec![
+            // The commit is already fixed, and skipping the snapshot lets parallel reads avoid
+            // contending for the working-copy lock.
+            "--ignore-working-copy".to_string(),
             "file".to_string(),
             "show".to_string(),
             "-r".to_string(),
@@ -3538,7 +3611,92 @@ fn write_file(path: &Path, content: &[u8]) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    std::fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
+    let mut partial = path.as_os_str().to_owned();
+    static NEXT_PARTIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let unique = NEXT_PARTIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    partial.push(format!(".{}-{unique}.partial", std::process::id()));
+    let partial = PathBuf::from(partial);
+    std::fs::write(&partial, content)
+        .with_context(|| format!("failed to write {}", partial.display()))?;
+    std::fs::rename(&partial, path).with_context(|| format!("failed to write {}", path.display()))
+}
+
+async fn fetch_details(
+    root: PathBuf,
+    commit_id: String,
+    has_conflict: bool,
+) -> Result<ChangeDetails> {
+    let output = run_jj(
+        root.clone(),
+        strings(&[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            &commit_id,
+            "-T",
+            jj::DETAILS_TEMPLATE,
+        ]),
+    )
+    .await?;
+    let mut details = jj::parse_details(&output.stdout_text())?;
+    if has_conflict {
+        details.conflicted_paths = conflicted_paths(&root, &commit_id).await?;
+    }
+    Ok(details)
+}
+
+/// Fetches the details of `(commit id, has conflict)` changes with one `jj log` for the batch,
+/// plus one `jj file list` per conflicted change.
+async fn fetch_batch_details(
+    root: PathBuf,
+    batch: Vec<(String, bool)>,
+) -> Result<Vec<(String, ChangeDetails)>> {
+    let revset = batch
+        .iter()
+        .map(|(commit_id, _)| commit_id.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    let output = run_jj(
+        root.clone(),
+        strings(&[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            &revset,
+            "-T",
+            jj::BATCH_DETAILS_TEMPLATE,
+        ]),
+    )
+    .await?;
+    let mut fetched = jj::parse_batch_details(&output.stdout_text())?;
+    for (commit_id, details) in &mut fetched {
+        let has_conflict = batch
+            .iter()
+            .any(|(batch_commit, has_conflict)| batch_commit == commit_id && *has_conflict);
+        if has_conflict {
+            details.conflicted_paths = conflicted_paths(&root, commit_id).await?;
+        }
+    }
+    Ok(fetched)
+}
+
+async fn conflicted_paths(root: &Path, commit_id: &str) -> Result<Vec<String>> {
+    let output = run_jj(
+        root.to_path_buf(),
+        strings(&[
+            "--ignore-working-copy",
+            "file",
+            "list",
+            "-r",
+            commit_id,
+            "-T",
+            jj::CONFLICTED_FILES_TEMPLATE,
+        ]),
+    )
+    .await?;
+    Ok(jj::parse_path_list(&output.stdout_text()))
 }
 
 impl Render for JjPanel {

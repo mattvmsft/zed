@@ -41,11 +41,24 @@ pub const LOG_TEMPLATE: &str = concat!(
     r#" ++ "\x1f" ++ description.first_line() ++ "\n""#,
 );
 
-pub const DETAILS_TEMPLATE: &str = concat!(
-    r#"description ++ "\x1d" ++ parents.map(|p| p.commit_id()).join(",") ++ "\x1d""#,
-    r#" ++ self.diff().files().map(|e| e.status() ++ "\x1f" ++ e.source().path()"#,
-    r#" ++ "\x1f" ++ e.path()).join("\x1e")"#,
-);
+macro_rules! details_template {
+    () => {
+        concat!(
+            r#"description ++ "\x1d" ++ parents.map(|p| p.commit_id()).join(",") ++ "\x1d""#,
+            r#" ++ self.diff().files().map(|e| e.status() ++ "\x1f" ++ e.source().path()"#,
+            r#" ++ "\x1f" ++ e.path()).join("\x1e")"#,
+        )
+    };
+}
+
+pub const DETAILS_TEMPLATE: &str = details_template!();
+
+/// Details for many changes from one `jj log --no-graph` invocation; each record starts with
+/// [`RECORD_START`] and the commit id, so it can be parsed with [`parse_batch_details`].
+pub const BATCH_DETAILS_TEMPLATE: &str =
+    concat!(r#""\x02" ++ commit_id ++ "\x1d" ++ "#, details_template!());
+
+const RECORD_START: char = '\u{2}';
 
 pub const CONFLICTED_FILES_TEMPLATE: &str = r#"if(conflict, path ++ "\x1e")"#;
 
@@ -401,6 +414,22 @@ pub fn parse_details(output: &str) -> Result<ChangeDetails> {
             .collect(),
         conflicted_paths: Vec::new(),
     })
+}
+
+pub fn parse_batch_details(output: &str) -> Result<Vec<(String, ChangeDetails)>> {
+    output
+        .split(RECORD_START)
+        .filter(|record| !record.trim().is_empty())
+        .map(|record| {
+            let (commit_id, details) = record
+                .split_once(SECTION_SEPARATOR)
+                .context("unexpected jj change details output")?;
+            if !is_commit_id(commit_id) {
+                bail!("unexpected commit id in jj change details output");
+            }
+            Ok((commit_id.to_string(), parse_details(details)?))
+        })
+        .collect()
 }
 
 pub fn parse_path_list(output: &str) -> Vec<String> {
@@ -838,6 +867,38 @@ mod tests {
             std::fs::write(directory.join("b c(1).txt"), "two\n").unwrap();
             std::fs::write(directory.join("d.txt"), "three\n").unwrap();
             jj(&["describe", "--message=second"]).await;
+
+            let commit_ids = log()
+                .await
+                .changes
+                .into_iter()
+                .filter(|change| !change.is_root)
+                .map(|change| change.commit_id)
+                .collect::<Vec<_>>();
+            let output = jj(&[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                &commit_ids.join("|"),
+                "-T",
+                BATCH_DETAILS_TEMPLATE,
+            ])
+            .await;
+            let batch = parse_batch_details(&output.stdout_text()).unwrap();
+            assert_eq!(batch.len(), commit_ids.len());
+            for (commit_id, details) in batch {
+                let output = jj(&[
+                    "log",
+                    "--no-graph",
+                    "-r",
+                    &commit_id,
+                    "-T",
+                    DETAILS_TEMPLATE,
+                ])
+                .await;
+                assert_eq!(details, parse_details(&output.stdout_text()).unwrap());
+            }
 
             let graph = log().await;
             assert_eq!(graph.changes.len(), 3);

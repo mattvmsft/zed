@@ -46,30 +46,38 @@ async fn load_entries(
     project: &Entity<Project>,
     cx: &mut AsyncApp,
 ) -> Result<(Vec<Entry>, Option<PathBuf>)> {
-    let mut entries = Vec::with_capacity(diff_pairs.len());
-    let mut all_paths = Vec::with_capacity(diff_pairs.len());
+    let loads = diff_pairs.into_iter().enumerate().map(|(ix, pair)| {
+        let project = project.clone();
+        let mut cx = cx.clone();
+        async move {
+            let old_path = PathBuf::from(&pair[0]);
+            let new_path = PathBuf::from(&pair[1]);
 
-    for (ix, pair) in diff_pairs.into_iter().enumerate() {
-        let old_path = PathBuf::from(&pair[0]);
-        let new_path = PathBuf::from(&pair[1]);
+            let old_buffer = project.update(&mut cx, |project, cx| {
+                project.open_local_buffer(&old_path, cx)
+            });
+            let new_buffer = project.update(&mut cx, |project, cx| {
+                project.open_local_buffer(&new_path, cx)
+            });
+            let (old_buffer, new_buffer) =
+                futures::future::try_join(old_buffer, new_buffer).await?;
 
-        let old_buffer = project
-            .update(cx, |project, cx| project.open_local_buffer(&old_path, cx))
-            .await?;
-        let new_buffer = project
-            .update(cx, |project, cx| project.open_local_buffer(&new_path, cx))
-            .await?;
+            let diff = build_buffer_diff(&old_buffer, &new_buffer, &mut cx).await?;
 
-        let diff = build_buffer_diff(&old_buffer, &new_buffer, cx).await?;
-
-        all_paths.push(new_path.clone());
-        entries.push(Entry {
-            index: ix,
-            new_path,
-            new_buffer: new_buffer.clone(),
-            diff,
-        });
-    }
+            anyhow::Ok(Entry {
+                index: ix,
+                new_path,
+                new_buffer,
+                diff,
+            })
+        }
+    });
+    // Buffers load concurrently so that opening many files isn't a sum of their load times.
+    let entries = futures::future::try_join_all(loads).await?;
+    let all_paths = entries
+        .iter()
+        .map(|entry| entry.new_path.clone())
+        .collect::<Vec<_>>();
 
     let common_root = common_prefix(&all_paths);
     Ok((entries, common_root))

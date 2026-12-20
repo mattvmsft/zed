@@ -26,6 +26,7 @@ To show a different set of changes, click the revset button in the toolbar and e
 Leave the revset empty to return to jj's default log.
 
 The graph refreshes when files in your project change and whenever any `jj` command records an operation, including commands you run in a terminal.
+After each refresh, the panel loads the file lists of the changes in the graph in the background, starting with the top rows, so selecting a change usually shows its files immediately.
 
 ## Working with Changes {#working-with-changes}
 
