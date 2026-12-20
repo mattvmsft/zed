@@ -2520,17 +2520,30 @@ impl JjPanel {
                 let workspaces: Vec<&str> = change.working_copies.split_whitespace().collect();
                 // The current workspace is already marked "You are here".
                 let show = !change.is_working_copy || workspaces.len() > 1;
+                let players = cx.theme().players();
+                let mut all_workspaces: Vec<&str> = self
+                    .graph
+                    .changes
+                    .iter()
+                    .flat_map(|change| change.working_copies.split_whitespace())
+                    .map(|workspace| workspace.trim_end_matches('@'))
+                    .collect();
+                all_workspaces.sort_unstable();
+                all_workspaces.dedup();
                 workspaces
                     .into_iter()
-                    .filter(move |_| show)
+                    .filter(|_| show)
                     .map(|workspace| {
                         let name = workspace.trim_end_matches('@');
                         pill(
                             Some(IconName::GitWorktree),
                             format!("workspace: {name}").into(),
-                            style.workspace,
+                            players
+                                .color_for_participant(workspace_color_index(&all_workspaces, name))
+                                .cursor,
                         )
                     })
+                    .collect::<Vec<_>>()
             })
             .child(title)
             .when(change.is_divergent, |this| {
@@ -2935,7 +2948,6 @@ struct GraphStyle {
     error: Hsla,
     muted: Hsla,
     change_id: Hsla,
-    workspace: Hsla,
     panel: Hsla,
     hover: Hsla,
     selected: Hsla,
@@ -2952,7 +2964,6 @@ impl GraphStyle {
             error: cx.theme().status().error,
             muted: colors.text_muted,
             change_id: colors.terminal_ansi_magenta,
-            workspace: colors.terminal_ansi_green,
             panel: colors.panel_background,
             hover: colors.ghost_element_hover,
             selected: colors.ghost_element_selected,
@@ -3170,6 +3181,14 @@ fn line_border(mut corner: Div, sides: [bool; 4]) -> Div {
     widths.bottom = bottom.then_some(width);
     widths.left = left.then_some(width);
     corner
+}
+
+/// Colors workspaces by their position among all workspace names in the graph, so up to the
+/// theme's number of player colors every workspace gets a distinct color.
+fn workspace_color_index(all_workspaces: &[&str], name: &str) -> u32 {
+    all_workspaces
+        .binary_search(&name)
+        .unwrap_or_else(|index| index) as u32
 }
 
 fn pill(icon: Option<IconName>, label: SharedString, color: Hsla) -> impl IntoElement {
