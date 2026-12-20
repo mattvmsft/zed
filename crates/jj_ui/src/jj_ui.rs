@@ -3107,58 +3107,87 @@ fn gutter_segments(
         let group = start..end;
         start = end;
 
-        let mut tops = Vec::new();
-        let mut bottoms = Vec::new();
+        // Lanes entering from above only, leaving below only, or passing through the junction.
+        let mut incoming = Vec::new();
+        let mut outgoing = Vec::new();
+        let mut through = Vec::new();
         let mut nodes = Vec::new();
         for column in group.clone() {
             let character = cells[column];
+            let from_above = neighbor_connects(previous, column, 1);
+            let to_below = neighbor_connects(next, column, 0);
             if is_graph_node(character) {
                 nodes.push(column);
-                if neighbor_connects(previous, column, 1) {
+                if from_above {
                     result.push(segment((column, Top), (column, Middle)));
                 }
-                if neighbor_connects(next, column, 0) {
+                if to_below {
                     result.push(segment((column, Middle), (column, Bottom)));
                 }
-            } else {
-                let [up, down, _, _] = segments(character);
-                if up {
-                    tops.push(column);
+                continue;
+            }
+            let [up, down, _, _] = segments(character);
+            // jj draws a lane crossing a junction as `─` or `┼`; it continues straight and takes
+            // no part in the junction.
+            if character == '┼' || (character == '─' && from_above && to_below) {
+                result.push(segment((column, Top), (column, Bottom)));
+                continue;
+            }
+            // `┬` and `╭` also hide a lane that continues from above, as `┴` and `╰` do below.
+            match (
+                up || (from_above && character != '─'),
+                down || (to_below && character != '─'),
+            ) {
+                (true, true) => {
+                    through.push(column);
+                    result.push(segment((column, Top), (column, Bottom)));
                 }
-                if down {
-                    bottoms.push(column);
-                }
+                (true, false) => incoming.push(column),
+                (false, true) => outgoing.push(column),
+                (false, false) => {}
             }
         }
 
-        for &node in &nodes {
-            result.extend(
-                tops.iter()
-                    .filter(|&&top| top != node)
-                    .map(|&top| segment((top, Top), (node, Middle))),
-            );
-            result.extend(
-                bottoms
-                    .iter()
-                    .filter(|&&bottom| bottom != node)
-                    .map(|&bottom| segment((node, Middle), (bottom, Bottom))),
-            );
-        }
         if !nodes.is_empty() {
+            for &node in &nodes {
+                result.extend(
+                    incoming
+                        .iter()
+                        .chain(&through)
+                        .filter(|&&top| top != node)
+                        .map(|&top| segment((top, Top), (node, Middle))),
+                );
+                result.extend(
+                    outgoing
+                        .iter()
+                        .chain(&through)
+                        .filter(|&&bottom| bottom != node)
+                        .map(|&bottom| segment((node, Middle), (bottom, Bottom))),
+                );
+            }
             continue;
         }
-        if !tops.is_empty() && !bottoms.is_empty() {
-            for &top in &tops {
-                for &bottom in &bottoms {
+        let has_bottoms = !outgoing.is_empty() || !through.is_empty();
+        let has_tops = !incoming.is_empty() || !through.is_empty();
+        if has_tops && has_bottoms {
+            // Merges: lanes ending here curve into every lane that continues below.
+            for &top in &incoming {
+                for &bottom in outgoing.iter().chain(&through) {
+                    result.push(segment((top, Top), (bottom, Bottom)));
+                }
+            }
+            // Forks: lanes starting here branch off the lanes that pass through.
+            for &bottom in &outgoing {
+                for &top in &through {
                     result.push(segment((top, Top), (bottom, Bottom)));
                 }
             }
         } else {
             // Lanes that only end (or only start) here, such as `~` or a lone `╰─╯`.
-            for &top in &tops {
+            for &top in &incoming {
                 result.push(segment((top, Top), (top, Middle)));
             }
-            for &bottom in &bottoms {
+            for &bottom in &outgoing {
                 result.push(segment((bottom, Middle), (bottom, Bottom)));
             }
             if group.len() > 1 {
@@ -3559,6 +3588,37 @@ mod tests {
         assert_eq!(
             row_segments("~", "│", ""),
             vec![segment((0, Top), (0, Middle))]
+        );
+        // Lanes crossing a wide fork pass straight through instead of joining it.
+        assert_eq!(
+            row_segments("├─────╮", "○ │ │", "│ │ │ │"),
+            vec![
+                segment((0, Top), (0, Bottom)),
+                segment((2, Top), (2, Bottom)),
+                segment((4, Top), (4, Bottom)),
+                segment((0, Top), (6, Bottom)),
+            ]
+        );
+        assert_eq!(
+            row_segments("├─┼─╯", "○ │ │", "│ │"),
+            vec![
+                segment((0, Top), (0, Bottom)),
+                segment((2, Top), (2, Bottom)),
+                segment((4, Top), (0, Bottom)),
+            ]
+        );
+        // From a real jj 0.40 log: a merge whose parents are lanes 2 and 6, crossing lane 4.
+        // Lanes 2 and 6 continue from above even though jj draws `╭` and `┬` there.
+        assert_eq!(
+            row_segments("│ ╭───┬─╯", "│ │ │ │ ○", "│ │ │ ○"),
+            vec![
+                segment((0, Top), (0, Bottom)),
+                segment((2, Top), (2, Bottom)),
+                segment((4, Top), (4, Bottom)),
+                segment((6, Top), (6, Bottom)),
+                segment((8, Top), (2, Bottom)),
+                segment((8, Top), (6, Bottom)),
+            ]
         );
     }
     #[test]
