@@ -1341,6 +1341,7 @@ impl JjPanel {
             return;
         }
         let commit_id = change.commit_id.clone();
+        let label = diff_label(change);
         let parent = change.parent_commit_ids.first().cloned();
         let is_working_copy = change.is_working_copy;
         let has_conflict = change.has_conflict;
@@ -1403,6 +1404,7 @@ impl JjPanel {
                         (task, left_dock_was_open)
                     })?;
                 let view = task.await?;
+                view.update(cx, |view, cx| view.set_label(label, cx));
                 // MultiDiffView hides the left dock, which may be the dock holding this panel.
                 workspace.update_in(cx, |workspace, window, cx| {
                     if left_dock_was_open {
@@ -3586,6 +3588,21 @@ fn write_snapshot(path: &Path, content: &[u8]) -> Result<()> {
     write_file(path, content)
 }
 
+/// Tab label for a change's diff: the start of its description followed by its change id.
+fn diff_label(change: &jj::Change) -> String {
+    const MAX_DESCRIPTION_CHARS: usize = 30;
+    let description = change.description_first_line.trim();
+    let description = if description.is_empty() {
+        "(no description set)".to_string()
+    } else if description.chars().count() > MAX_DESCRIPTION_CHARS {
+        let truncated: String = description.chars().take(MAX_DESCRIPTION_CHARS).collect();
+        format!("{}…", truncated.trim_end())
+    } else {
+        description.to_string()
+    };
+    format!("{description} ({})", change.short_change_id())
+}
+
 async fn file_content(root: &Path, commit_id: &str, path: &str) -> Result<Vec<u8>> {
     let output = run_jj(
         root.to_path_buf(),
@@ -3814,6 +3831,22 @@ mod tests {
         let chars = |text: &str| text.chars().collect::<Vec<_>>();
         let (previous, next) = (chars(previous), chars(next));
         gutter_segments(&chars(row), Some(&previous), Some(&next))
+    }
+
+    #[test]
+    fn diff_label_truncates_description_and_appends_change_id() {
+        let change = |description: &str| jj::Change {
+            change_id_prefix: "ww".into(),
+            change_id_rest: "rpoxpp".into(),
+            description_first_line: description.into(),
+            ..Default::default()
+        };
+        assert_eq!(diff_label(&change("Fix typo")), "Fix typo (wwrpoxpp)");
+        assert_eq!(
+            diff_label(&change("M12: share original hospital journal entries")),
+            "M12: share original hospital j… (wwrpoxpp)"
+        );
+        assert_eq!(diff_label(&change("  ")), "(no description set) (wwrpoxpp)");
     }
 
     #[test]

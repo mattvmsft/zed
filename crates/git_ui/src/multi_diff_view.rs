@@ -30,6 +30,7 @@ use workspace::{
 pub struct MultiDiffView {
     editor: Entity<SplittableEditor>,
     file_count: usize,
+    label: Option<SharedString>,
     _editor_event_subscription: Subscription,
     _buffer_language_subscription: Subscription,
 }
@@ -261,9 +262,16 @@ impl MultiDiffView {
         Self {
             editor,
             file_count,
+            label: None,
             _editor_event_subscription: editor_event_subscription,
             _buffer_language_subscription: buffer_language_subscription,
         }
+    }
+
+    /// Replaces the "Diff" prefix of the tab title, e.g. with a description of what is being diffed.
+    pub fn set_label(&mut self, label: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.label = Some(label.into());
+        cx.emit(EditorEvent::TitleChanged);
     }
 
     fn title(&self) -> SharedString {
@@ -272,7 +280,8 @@ impl MultiDiffView {
         } else {
             format!("{} files", self.file_count)
         };
-        format!("Diff ({suffix})").into()
+        let label = self.label.as_deref().unwrap_or("Diff");
+        format!("{label} ({suffix})").into()
     }
 }
 
