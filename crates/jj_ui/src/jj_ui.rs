@@ -13,6 +13,7 @@ use db::kvp::KeyValueStore;
 use editor::{Editor, EditorEvent};
 use fs::Fs;
 use futures::StreamExt as _;
+use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
     Action, AnyElement, Bounds, ClickEvent, ClipboardItem, DismissEvent, Entity, EventEmitter,
@@ -234,6 +235,7 @@ pub struct JjPanel {
     watch_task: Task<()>,
     serialization_task: Task<()>,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
+    change_diff: Option<(String, WeakEntity<MultiDiffView>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -333,6 +335,7 @@ impl JjPanel {
                 watch_task: Task::ready(()),
                 serialization_task: Task::ready(()),
                 context_menu: None,
+                change_diff: None,
                 _subscriptions: subscriptions,
             };
             this.reload_repository(cx);
@@ -1244,6 +1247,113 @@ impl JjPanel {
                     FileDiffView::open(old_path, new_path, None, workspace, window, cx)
                 })?
                 .await?;
+                anyhow::Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                this.update(cx, |this, cx| {
+                    this.set_status(format!("Failed to open diff: {error:#}"), true, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Opens every file changed by a change in one scrollable diff, reusing the tab when the same
+    /// change is clicked again.
+    fn open_change_diff(&mut self, commit_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(root), Some(change)) = (self.root(), self.change(commit_id)) else {
+            return;
+        };
+        if change.is_empty {
+            return;
+        }
+        if let Some((open_commit, view)) = &self.change_diff
+            && open_commit == commit_id
+            && let Some(view) = view.upgrade()
+        {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.activate_item(&view, true, true, window, cx);
+                })
+                .ok();
+            return;
+        }
+        let commit_id = change.commit_id.clone();
+        let parent = change.parent_commit_ids.first().cloned();
+        let is_working_copy = change.is_working_copy;
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                let pairs = cx
+                    .background_spawn({
+                        let commit_id = commit_id.clone();
+                        async move {
+                            let output = run_jj(
+                                root.clone(),
+                                strings(&[
+                                    "log",
+                                    "--no-graph",
+                                    "-r",
+                                    &commit_id,
+                                    "-T",
+                                    jj::DETAILS_TEMPLATE,
+                                ]),
+                            )
+                            .await?;
+                            let files = jj::parse_details(&output.stdout_text())?.files;
+                            let mut pairs = Vec::with_capacity(files.len());
+                            for file in files {
+                                let paths = materialize_diff(
+                                    root.clone(),
+                                    commit_id.clone(),
+                                    parent.clone(),
+                                    file.clone(),
+                                    is_working_copy,
+                                )
+                                .await?;
+                                pairs.push((file, paths));
+                            }
+                            anyhow::Ok(pairs)
+                        }
+                    })
+                    .await?;
+                if let [(_, (old_path, new_path))] = pairs.as_slice() {
+                    let (old_path, new_path) = (old_path.clone(), new_path.clone());
+                    cx.update(|window, cx| {
+                        FileDiffView::open(old_path, new_path, None, workspace, window, cx)
+                    })?
+                    .await?;
+                    return anyhow::Ok(());
+                }
+                let pairs = pairs
+                    .into_iter()
+                    .map(|(_, (old_path, new_path))| {
+                        [
+                            old_path.to_string_lossy().into_owned(),
+                            new_path.to_string_lossy().into_owned(),
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                let (task, left_dock_was_open) =
+                    workspace.update_in(cx, |workspace, window, cx| {
+                        let left_dock_was_open = workspace.left_dock().read(cx).is_open();
+                        let task = MultiDiffView::open(pairs, workspace, window, cx);
+                        (task, left_dock_was_open)
+                    })?;
+                let view = task.await?;
+                // MultiDiffView hides the left dock, which may be the dock holding this panel.
+                workspace.update_in(cx, |workspace, window, cx| {
+                    if left_dock_was_open {
+                        workspace
+                            .left_dock()
+                            .update(cx, |dock, cx| dock.set_open(true, window, cx));
+                    }
+                })?;
+                this.update(cx, |this, _| {
+                    this.change_diff = Some((commit_id, view.downgrade()));
+                })?;
                 anyhow::Ok(())
             }
             .await;
@@ -2576,11 +2686,12 @@ impl JjPanel {
             )
             .on_click(cx.listener({
                 let commit_id = commit_id.clone();
-                move |this, event: &ClickEvent, _, cx| {
+                move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() >= 2 {
                         this.edit_change(&commit_id, cx);
                     } else {
                         this.select(&commit_id, cx);
+                        this.open_change_diff(&commit_id, window, cx);
                     }
                 }
             }))
@@ -2977,27 +3088,21 @@ struct NodeStyle {
     border: Hsla,
 }
 
+/// The border shows the change's state and the fill shows whether it has any file changes:
+/// empty changes are hollow.
 fn node_style(change: &jj::Change, style: &GraphStyle) -> NodeStyle {
-    if change.has_conflict {
-        NodeStyle {
-            fill: style.error.opacity(0.35),
-            border: style.error,
-        }
+    let border = if change.has_conflict {
+        style.error
     } else if change.is_working_copy {
-        NodeStyle {
-            fill: style.accent,
-            border: style.accent,
-        }
+        style.accent
     } else if change.is_immutable {
-        NodeStyle {
-            fill: style.line,
-            border: style.line,
-        }
+        style.muted.opacity(0.6)
     } else {
-        NodeStyle {
-            fill: style.panel,
-            border: style.line,
-        }
+        style.line
+    };
+    NodeStyle {
+        fill: if change.is_empty { style.panel } else { border },
+        border,
     }
 }
 

@@ -9352,6 +9352,7 @@ dependencies = [
  "editor",
  "fs",
  "futures 0.3.34",
+ "git_ui",
  "git_ui_core",
  "gpui",
  "log",

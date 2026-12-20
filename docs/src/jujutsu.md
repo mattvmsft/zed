@@ -16,7 +16,8 @@ Because it uses your own `jj`, the panel follows your jj configuration, revset a
 ## The Change Graph {#change-graph}
 
 The graph shows the same changes and edges as `jj log`, one row per change.
-The working-copy change has a filled node and a **You are here** label, immutable changes such as trunk have solid gray nodes, and changes with unresolved conflicts have red nodes and a warning icon.
+The working-copy change has an accent-colored node and a **You are here** label, immutable changes such as trunk have dimmed nodes, and changes with unresolved conflicts have red nodes and a warning icon.
+Nodes of changes that modify files are filled; empty changes have hollow nodes.
 
 Each row shows the change's bookmarks and tags, the first line of its description, how long ago it was authored, and its short change ID (with the unique prefix highlighted).
 Divergent changes are labeled in red.
@@ -28,8 +29,8 @@ The graph refreshes when files in your project change and whenever any `jj` comm
 
 ## Working with Changes {#working-with-changes}
 
-Select a change to list the files it modifies beneath it. Click the chevron to collapse or expand the list.
-Click a file to open its diff.
+Click a change to select it, list the files it modifies beneath it, and open the diffs of all of those files in one scrollable tab. Click the chevron to collapse or expand the file list.
+Click a file to open just its diff.
 In the working-copy change, the right side of the diff is the file itself, so you can edit it there.
 
 Hover over a change to show buttons for **Squash into Parent**, **New Change on Top**, **Edit Change**, and **Edit Description**.
