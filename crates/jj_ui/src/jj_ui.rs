@@ -17,11 +17,11 @@ use futures::{StreamExt as _, TryStreamExt as _};
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
-    Action, AnyElement, Bounds, ClickEvent, ClipboardItem, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyContext, MouseButton,
-    MouseDownEvent, PathBuilder, Pixels, Point, PromptLevel, Render, ScrollStrategy, StyledText,
-    Subscription, Task, UniformListScrollHandle, WeakEntity, actions, anchored, canvas, deferred,
-    point, uniform_list,
+    Action, AnyElement, AnyWeakEntity, Bounds, ClickEvent, ClipboardItem, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyContext,
+    MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, PromptLevel, Render, ScrollStrategy,
+    StyledText, Subscription, Task, UniformListScrollHandle, WeakEntity, actions, anchored, canvas,
+    deferred, point, uniform_list,
 };
 use jj::{ChangeDetails, FileChange, FileStatus, GraphRowKind, LogGraph, Trunk};
 use project::{
@@ -35,7 +35,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 use task::{RevealStrategy, SpawnInTerminal, TaskId};
 use ui::{ContextMenu, ContextMenuEntry, Tooltip, prelude::*};
@@ -75,6 +75,14 @@ const OP_HEADS_WATCH_LATENCY: Duration = Duration::from_millis(100);
 const PREFETCH_BATCH_SIZE: usize = 50;
 const PREFETCH_LIMIT: usize = 1000;
 const DIFF_LOAD_CONCURRENCY: usize = 8;
+/// Changes touching more files than this keep only a prefix of their file list in memory.
+const MAX_CACHED_FILES: usize = 5000;
+/// Diff snapshots not shown in an open tab are deleted once they are this old.
+const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const SNAPSHOT_PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Rewritten whenever a snapshot directory is opened, since nested writes don't update the
+/// directory's own modification time.
+const SNAPSHOT_MARKER: &str = ".last-used";
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
@@ -248,6 +256,10 @@ pub struct JjPanel {
     serialization_task: Task<()>,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     change_diff: Option<(String, WeakEntity<MultiDiffView>)>,
+    /// Diff tabs opened by the panel and the snapshot directory each one shows, so snapshot
+    /// cleanup never deletes files out from under an open tab.
+    snapshot_views: Vec<(PathBuf, AnyWeakEntity)>,
+    last_snapshot_prune: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -351,6 +363,8 @@ impl JjPanel {
                 serialization_task: Task::ready(()),
                 context_menu: None,
                 change_diff: None,
+                snapshot_views: Vec::new(),
+                last_snapshot_prune: None,
                 _subscriptions: subscriptions,
             };
             this.reload_repository(cx);
@@ -651,7 +665,41 @@ impl JjPanel {
         self.load_details(cx);
         self.prefetch_details(cx);
         self.sync_external_conflicts(cx);
+        self.prune_snapshots(cx);
         cx.notify();
+    }
+
+    fn prune_snapshots(&mut self, cx: &mut Context<Self>) {
+        if self
+            .last_snapshot_prune
+            .is_some_and(|last_prune| last_prune.elapsed() < SNAPSHOT_PRUNE_INTERVAL)
+        {
+            return;
+        }
+        self.last_snapshot_prune = Some(Instant::now());
+        self.snapshot_views
+            .retain(|(_, view)| view.upgrade().is_some());
+        let in_use = self
+            .snapshot_views
+            .iter()
+            .map(|(directory, _)| directory.clone())
+            .collect::<HashSet<_>>();
+        cx.background_spawn(async move {
+            prune_snapshot_directories(
+                &snapshot_root(),
+                &in_use,
+                SNAPSHOT_MAX_AGE,
+                SystemTime::now(),
+            )
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn track_snapshot_view(&mut self, directory: PathBuf, view: AnyWeakEntity) {
+        self.snapshot_views
+            .retain(|(_, view)| view.upgrade().is_some());
+        self.snapshot_views.push((directory, view));
     }
 
     /// Reports the working copy's conflicted files to the project, so the editor offers its
@@ -830,7 +878,8 @@ impl JjPanel {
                 .background_spawn(fetch_details(root, commit_id.clone(), has_conflict))
                 .await;
             this.update(cx, |this, cx| match result {
-                Ok(details) => {
+                Ok(mut details) => {
+                    details.cap_files(MAX_CACHED_FILES);
                     this.show_description(&commit_id, &details.description, is_immutable, cx);
                     this.details_cache
                         .insert(commit_id.clone(), details.clone());
@@ -891,10 +940,11 @@ impl JjPanel {
             .as_ref()
             .map(|selection| selection.commit_id.clone());
         let mut selected_fetched = false;
-        for (commit_id, details) in fetched {
+        for (commit_id, mut details) in fetched {
             if self.change(&commit_id).is_none() {
                 continue;
             }
+            details.cap_files(MAX_CACHED_FILES);
             selected_fetched |= selected_commit.as_ref() == Some(&commit_id);
             self.details_cache.insert(commit_id, details);
         }
@@ -1366,26 +1416,35 @@ impl JjPanel {
         let parent = details.details.parent_commit_ids.first().cloned();
         let is_working_copy = change.is_working_copy;
         let workspace = self.workspace.clone();
+        let directory = snapshot_directory(&commit_id);
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let (old_path, new_path) = cx
-                    .background_spawn(async move {
-                        let sides = fetch_diff_sides(
-                            &root,
-                            parent.as_deref(),
-                            &commit_id,
-                            std::slice::from_ref(&file),
-                        )
-                        .await
-                        .remove(&jj::git_diff_header(&file));
-                        materialize_diff(root, commit_id, parent, file, sides, is_working_copy)
+                    .background_spawn({
+                        let directory = directory.clone();
+                        async move {
+                            touch_snapshot_directory(&directory)?;
+                            let sides = fetch_diff_sides(
+                                &root,
+                                parent.as_deref(),
+                                &commit_id,
+                                std::slice::from_ref(&file),
+                            )
                             .await
+                            .remove(&jj::git_diff_header(&file));
+                            materialize_diff(root, commit_id, parent, file, sides, is_working_copy)
+                                .await
+                        }
                     })
                     .await?;
-                cx.update(|window, cx| {
-                    FileDiffView::open(old_path, new_path, None, workspace, window, cx)
-                })?
-                .await?;
+                let view = cx
+                    .update(|window, cx| {
+                        FileDiffView::open(old_path, new_path, None, workspace, window, cx)
+                    })?
+                    .await?;
+                this.update(cx, |this, _| {
+                    this.track_snapshot_view(directory, view.downgrade().into())
+                })?;
                 anyhow::Ok(())
             }
             .await;
@@ -1423,7 +1482,11 @@ impl JjPanel {
         }
         let change = change.clone();
         let parent = change.parent_commit_ids.first().cloned();
-        let cached = self.details_cache.get(commit_id).cloned();
+        let cached = self
+            .details_cache
+            .get(commit_id)
+            .filter(|details| details.omitted_files == 0)
+            .cloned();
         let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
@@ -1516,13 +1579,16 @@ impl JjPanel {
         let cached_files = self
             .details_cache
             .get(&commit_id)
+            .filter(|details| details.omitted_files == 0)
             .map(|details| details.files.clone());
         let workspace = self.workspace.clone();
+        let directory = snapshot_directory(&commit_id);
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let pairs = cx
                     .background_spawn({
                         let commit_id = commit_id.clone();
+                        let directory = directory.clone();
                         async move {
                             let files = match cached_files {
                                 Some(files) => files,
@@ -1532,20 +1598,60 @@ impl JjPanel {
                                         .files
                                 }
                             };
-                            let mut sides =
-                                fetch_diff_sides(&root, parent.as_deref(), &commit_id, &files)
-                                    .await;
-                            futures::stream::iter(files)
-                                .map(|file| {
-                                    let file_sides = sides.remove(&jj::git_diff_header(&file));
-                                    materialize_diff(
-                                        root.clone(),
-                                        commit_id.clone(),
-                                        parent.clone(),
-                                        file,
-                                        file_sides,
-                                        is_working_copy,
-                                    )
+                            touch_snapshot_directory(&directory)?;
+                            // Each file is written out as soon as jj prints it, so memory use is
+                            // bounded by the largest file rather than by the whole change.
+                            let indices = files
+                                .iter()
+                                .enumerate()
+                                .map(|(index, file)| (jj::git_diff_header(file), index))
+                                .collect::<HashMap<_, _>>();
+                            let mut written = vec![None; files.len()];
+                            let streamed = stream_diff_sides(
+                                &root,
+                                parent.as_deref(),
+                                &commit_id,
+                                &files,
+                                |header, sides| {
+                                    if let Some(&index) = indices.get(&header)
+                                        && let Some(file) = files.get(index)
+                                    {
+                                        written[index] = Some(write_diff_sides(
+                                            &root,
+                                            &directory,
+                                            file,
+                                            sides,
+                                            is_working_copy,
+                                        )?);
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .await;
+                            if let Err(error) = streamed {
+                                log::warn!("falling back to reading files one by one: {error:#}");
+                            }
+                            futures::stream::iter(files.into_iter().zip(written))
+                                .map(|(file, written)| {
+                                    let root = root.clone();
+                                    let commit_id = commit_id.clone();
+                                    let parent = parent.clone();
+                                    async move {
+                                        match written {
+                                            Some(pair) => Ok(pair),
+                                            None => {
+                                                materialize_diff(
+                                                    root,
+                                                    commit_id,
+                                                    parent,
+                                                    file,
+                                                    None,
+                                                    is_working_copy,
+                                                )
+                                                .await
+                                            }
+                                        }
+                                    }
                                 })
                                 .buffered(DIFF_LOAD_CONCURRENCY)
                                 .try_collect::<Vec<_>>()
@@ -1555,10 +1661,14 @@ impl JjPanel {
                     .await?;
                 if let [(old_path, new_path)] = pairs.as_slice() {
                     let (old_path, new_path) = (old_path.clone(), new_path.clone());
-                    cx.update(|window, cx| {
-                        FileDiffView::open(old_path, new_path, None, workspace, window, cx)
-                    })?
-                    .await?;
+                    let view = cx
+                        .update(|window, cx| {
+                            FileDiffView::open(old_path, new_path, None, workspace, window, cx)
+                        })?
+                        .await?;
+                    this.update(cx, |this, _| {
+                        this.track_snapshot_view(directory, view.downgrade().into())
+                    })?;
                     return anyhow::Ok(());
                 }
                 let pairs = pairs
@@ -1587,6 +1697,7 @@ impl JjPanel {
                     }
                 })?;
                 this.update(cx, |this, _| {
+                    this.track_snapshot_view(directory, view.downgrade().into());
                     this.change_diff = Some((commit_id, view.downgrade()));
                 })?;
                 anyhow::Ok(())
@@ -2623,6 +2734,9 @@ impl JjPanel {
                     rows.extend(
                         (0..details.files.len()).map(|index| child(VisibleRowKind::File(index))),
                     );
+                    if details.omitted_files > 0 {
+                        rows.push(child(VisibleRowKind::OmittedFiles(details.omitted_files)));
+                    }
                     if details.conflicted_paths.is_empty() && details.files.is_empty() {
                         rows.push(child(VisibleRowKind::Placeholder("No changes")));
                     }
@@ -2699,6 +2813,13 @@ impl JjPanel {
             }
             VisibleRowKind::Placeholder(text) => Some(plain_row(Some(
                 Label::new(text).size(LabelSize::XSmall).color(Color::Muted),
+            ))),
+            VisibleRowKind::OmittedFiles(count) => Some(plain_row(Some(
+                Label::new(format!(
+                    "…and {count} more files (click the change to see every diff)"
+                ))
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
             ))),
         }
     }
@@ -3333,6 +3454,7 @@ enum VisibleRowKind {
     Conflict(usize),
     File(usize),
     Placeholder(&'static str),
+    OmittedFiles(usize),
 }
 
 struct VisibleRow {
@@ -3785,40 +3907,110 @@ async fn materialize_diff(
     sides: Option<jj::FileSides>,
     is_working_copy: bool,
 ) -> Result<(PathBuf, PathBuf)> {
+    let sides = match sides {
+        Some(sides) => sides,
+        None => {
+            let old = match (&parent, file.status) {
+                (Some(parent), status) if status != FileStatus::Added => {
+                    file_content(&root, parent, &file.source_path).await?
+                }
+                _ => Vec::new(),
+            };
+            let new = if file.status == FileStatus::Removed || is_working_copy {
+                Vec::new()
+            } else {
+                file_content(&root, &commit_id, &file.path).await?
+            };
+            jj::FileSides { old, new }
+        }
+    };
+    write_diff_sides(
+        &root,
+        &snapshot_directory(&commit_id),
+        &file,
+        sides,
+        is_working_copy,
+    )
+}
+
+fn write_diff_sides(
+    root: &Path,
+    directory: &Path,
+    file: &FileChange,
+    sides: jj::FileSides,
+    is_working_copy: bool,
+) -> Result<(PathBuf, PathBuf)> {
     let relative = jj::safe_relative_path(&file.path).context("unsupported file path")?;
     let source_relative =
         jj::safe_relative_path(&file.source_path).context("unsupported file path")?;
-    let directory = std::env::temp_dir()
-        .join("zed-jj-panel")
-        .join(commit_id.get(..12).unwrap_or(&commit_id));
-
     let old_path = directory.join("before").join(source_relative);
-    let (old_side, new_side) = match sides {
-        Some(sides) => (Some(sides.old), Some(sides.new)),
-        None => (None, None),
-    };
-    let old_content = match (old_side, &parent, file.status) {
-        (Some(content), _, _) => content,
-        (None, Some(parent), status) if status != FileStatus::Added => {
-            file_content(&root, parent, &file.source_path).await?
-        }
-        _ => Vec::new(),
-    };
-    write_snapshot(&old_path, &old_content)?;
-
+    write_snapshot(&old_path, &sides.old)?;
     let new_path = if is_working_copy && file.status != FileStatus::Removed {
         root.join(relative)
     } else {
         let new_path = directory.join("after").join(relative);
-        let new_content = match new_side {
-            Some(content) => content,
-            None if file.status == FileStatus::Removed => Vec::new(),
-            None => file_content(&root, &commit_id, &file.path).await?,
-        };
-        write_snapshot(&new_path, &new_content)?;
+        write_snapshot(&new_path, &sides.new)?;
         new_path
     };
     Ok((old_path, new_path))
+}
+
+fn snapshot_root() -> PathBuf {
+    std::env::temp_dir().join("zed-jj-panel")
+}
+
+fn snapshot_directory(commit_id: &str) -> PathBuf {
+    snapshot_root().join(commit_id.get(..12).unwrap_or(commit_id))
+}
+
+fn touch_snapshot_directory(directory: &Path) -> Result<()> {
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("failed to create {}", directory.display()))?;
+    let marker = directory.join(SNAPSHOT_MARKER);
+    std::fs::write(&marker, []).with_context(|| format!("failed to write {}", marker.display()))
+}
+
+/// Deletes snapshot directories under `root` that aren't `in_use` and haven't been opened within
+/// `max_age`. Every rewrite of a change gets a new commit id and so a new directory, so without
+/// this the snapshots would accumulate forever.
+fn prune_snapshot_directories(
+    root: &Path,
+    in_use: &HashSet<PathBuf>,
+    max_age: Duration,
+    now: SystemTime,
+) -> Result<usize> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", root.display()));
+        }
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if in_use.contains(&path) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let last_used = std::fs::metadata(path.join(SNAPSHOT_MARKER))
+            .or_else(|_| entry.metadata())
+            .and_then(|metadata| metadata.modified());
+        let is_stale = match last_used {
+            Ok(last_used) => now.duration_since(last_used).is_ok_and(|age| age > max_age),
+            Err(error) => {
+                log::warn!("failed to read age of {}: {error}", path.display());
+                false
+            }
+        };
+        if is_stale {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => removed += 1,
+                Err(error) => log::warn!("failed to remove {}: {error}", path.display()),
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// Snapshots are always refreshed from jj because a diff view lets the user edit and save them,
@@ -3952,7 +4144,29 @@ async fn fetch_diff_sides(
     parent: Option<&str>,
     commit_id: &str,
     files: &[FileChange],
-) -> std::collections::HashMap<String, jj::FileSides> {
+) -> HashMap<String, jj::FileSides> {
+    let mut sides = HashMap::default();
+    let result = stream_diff_sides(root, parent, commit_id, files, |header, file_sides| {
+        sides.insert(header, file_sides);
+        Ok(())
+    })
+    .await;
+    if let Err(error) = result {
+        log::warn!("falling back to reading files one by one: {error:#}");
+        sides.clear();
+    }
+    sides
+}
+
+/// Like [`fetch_diff_sides`], but hands each file's sides (keyed by [`jj::git_diff_header`]) to
+/// `on_file` as soon as jj has printed it, so only one file is held in memory at a time.
+async fn stream_diff_sides(
+    root: &Path,
+    parent: Option<&str>,
+    commit_id: &str,
+    files: &[FileChange],
+    mut on_file: impl FnMut(String, jj::FileSides) -> Result<()>,
+) -> Result<()> {
     let mut args = strings(&[
         "--ignore-working-copy",
         "diff",
@@ -3983,15 +4197,19 @@ async fn fetch_diff_sides(
         args.push("--".to_string());
         args.extend(patterns);
     }
-    match run_jj(root.to_path_buf(), args).await {
-        Ok(output) => jj::parse_full_git_diff(&output.stdout),
-        Err(error) => {
-            log::warn!("falling back to reading files one by one: {error:#}");
-            Default::default()
+    let mut parser = jj::FullGitDiffParser::default();
+    jj::run_streaming(Path::new(JJ_BINARY), root, &args, |line| {
+        match parser.push_line(line) {
+            Some((header, sides)) => on_file(header, sides),
+            None => Ok(()),
         }
+    })
+    .await?;
+    match parser.finish() {
+        Some((header, sides)) => on_file(header, sides),
+        None => Ok(()),
     }
 }
-
 async fn file_content(root: &Path, commit_id: &str, path: &str) -> Result<Vec<u8>> {
     let output = run_jj(
         root.to_path_buf(),
@@ -4390,6 +4608,51 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(dock_of_panel(cx), Some(position));
         }
+    }
+
+    #[test]
+    fn prunes_only_stale_unused_snapshot_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "zed-jj-prune-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let snapshot = |name: &str, last_used: SystemTime| {
+            let directory = root.join(name);
+            std::fs::create_dir_all(directory.join("before")).unwrap();
+            std::fs::write(directory.join("before/file.txt"), "old").unwrap();
+            touch_snapshot_directory(&directory).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(directory.join(SNAPSHOT_MARKER))
+                .unwrap()
+                .set_modified(last_used)
+                .unwrap();
+            directory
+        };
+        let stale = snapshot("stale", now - 2 * day);
+        let recent = snapshot("recent", now - Duration::from_secs(60));
+        let open_in_tab = snapshot("open", now - 2 * day);
+        std::fs::write(root.join("stray-file"), "").unwrap();
+
+        let in_use = HashSet::from_iter([open_in_tab.clone()]);
+        let removed = prune_snapshot_directories(&root, &in_use, day, now).unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(!stale.exists());
+        assert!(recent.exists());
+        assert!(open_in_tab.exists());
+        assert!(root.join("stray-file").exists());
+        assert_eq!(
+            prune_snapshot_directories(&root.join("missing"), &in_use, day, now).unwrap(),
+            0
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

@@ -380,7 +380,21 @@ pub struct ChangeDetails {
     pub description: String,
     pub parent_commit_ids: Vec<String>,
     pub files: Vec<FileChange>,
+    /// How many files were dropped from `files` by [`ChangeDetails::cap_files`].
+    pub omitted_files: usize,
     pub conflicted_paths: Vec<String>,
+}
+
+impl ChangeDetails {
+    /// Keeps at most `max_files` files so a change touching a huge number of files doesn't stay
+    /// in memory in full; callers that need every file must fetch them again.
+    pub fn cap_files(&mut self, max_files: usize) {
+        if self.files.len() > max_files {
+            self.omitted_files += self.files.len() - max_files;
+            self.files.truncate(max_files);
+            self.files.shrink_to_fit();
+        }
+    }
 }
 
 pub fn parse_details(output: &str) -> Result<ChangeDetails> {
@@ -412,6 +426,7 @@ pub fn parse_details(output: &str) -> Result<ChangeDetails> {
                 })
             })
             .collect(),
+        omitted_files: 0,
         conflicted_paths: Vec::new(),
     })
 }
@@ -522,69 +537,64 @@ pub fn git_diff_header(file: &FileChange) -> String {
 /// recovered from the diff (binary files, and renames or mode changes without content changes)
 /// are omitted, so callers must fall back to reading them directly.
 pub fn parse_full_git_diff(output: &[u8]) -> std::collections::HashMap<String, FileSides> {
-    #[derive(Default)]
-    struct Section {
-        header: String,
-        sides: FileSides,
-        is_creation_or_deletion: bool,
-        hunk_count: usize,
-        remaining_old: usize,
-        remaining_new: usize,
-        last_line_sides: (bool, bool),
-        is_recoverable: bool,
-    }
-
-    impl Section {
-        fn finish(self, files: &mut std::collections::HashMap<String, FileSides>) {
-            let has_content =
-                self.hunk_count == 1 || (self.hunk_count == 0 && self.is_creation_or_deletion);
-            if self.is_recoverable
-                && has_content
-                && self.remaining_old == 0
-                && self.remaining_new == 0
-            {
-                files.insert(self.header, self.sides);
-            }
+    let mut parser = FullGitDiffParser::default();
+    let mut files = std::collections::HashMap::default();
+    for line in output.split_inclusive(|&byte| byte == b'\n') {
+        if let Some((header, sides)) = parser.push_line(line) {
+            files.insert(header, sides);
         }
     }
-
-    fn parse_range(range: &str) -> Option<(usize, usize)> {
-        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
-        Some((start.parse().ok()?, count.parse().ok()?))
+    if let Some((header, sides)) = parser.finish() {
+        files.insert(header, sides);
     }
+    files
+}
 
-    /// Parses `@@ -1,3 +1,4 @@`, requiring the hunk to start at the beginning of both files.
-    fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
-        let ranges = line.strip_prefix("@@ -")?.split(" @@").next()?;
-        let (old, new) = ranges.split_once(" +")?;
-        let (old_start, old_count) = parse_range(old)?;
-        let (new_start, new_count) = parse_range(new)?;
-        let starts_at_beginning =
-            |start: usize, count: usize| start == 1 || (start == 0 && count == 0);
-        (starts_at_beginning(old_start, old_count) && starts_at_beginning(new_start, new_count))
-            .then_some((old_count, new_count))
+/// Incremental form of [`parse_full_git_diff`], so a large diff can be consumed file by file
+/// while jj is still producing it instead of holding the whole change in memory.
+#[derive(Default)]
+pub struct FullGitDiffParser {
+    section: Option<DiffSection>,
+}
+
+#[derive(Default)]
+struct DiffSection {
+    header: String,
+    sides: FileSides,
+    is_creation_or_deletion: bool,
+    hunk_count: usize,
+    remaining_old: usize,
+    remaining_new: usize,
+    last_line_sides: (bool, bool),
+    is_recoverable: bool,
+}
+
+impl DiffSection {
+    fn finish(self) -> Option<(String, FileSides)> {
+        let has_content =
+            self.hunk_count == 1 || (self.hunk_count == 0 && self.is_creation_or_deletion);
+        (self.is_recoverable && has_content && self.remaining_old == 0 && self.remaining_new == 0)
+            .then_some((self.header, self.sides))
     }
+}
 
-    let mut files = std::collections::HashMap::default();
-    let mut section: Option<Section> = None;
-    for line in output.split_inclusive(|&byte| byte == b'\n') {
+impl FullGitDiffParser {
+    /// Consumes one line, including its trailing newline, and returns the previous file once a
+    /// new file's header shows it is complete.
+    pub fn push_line(&mut self, line: &[u8]) -> Option<(String, FileSides)> {
         if line.starts_with(b"diff --git ") {
-            if let Some(section) = section.take() {
-                section.finish(&mut files);
-            }
+            let finished = self.section.take().and_then(DiffSection::finish);
             let header = line.strip_suffix(b"\n").unwrap_or(line);
-            section = Some(Section {
+            self.section = Some(DiffSection {
                 header: String::from_utf8_lossy(header).into_owned(),
                 is_recoverable: true,
-                ..Section::default()
+                ..DiffSection::default()
             });
-            continue;
+            return finished;
         }
-        let Some(section) = section.as_mut() else {
-            continue;
-        };
+        let section = self.section.as_mut()?;
         if !section.is_recoverable {
-            continue;
+            return None;
         }
         let in_hunk = section.hunk_count > 0;
         match line.first() {
@@ -597,7 +607,8 @@ pub fn parse_full_git_diff(output: &[u8]) -> std::collections::HashMap<String, F
                 };
                 if (old && section.remaining_old == 0) || (new && section.remaining_new == 0) {
                     section.is_recoverable = false;
-                    continue;
+                    section.sides = FileSides::default();
+                    return None;
                 }
                 if old {
                     section.sides.old.extend_from_slice(content);
@@ -635,11 +646,31 @@ pub fn parse_full_git_diff(output: &[u8]) -> std::collections::HashMap<String, F
             _ if line.starts_with(b"Binary files ") => section.is_recoverable = false,
             _ => {}
         }
+        if !section.is_recoverable {
+            section.sides = FileSides::default();
+        }
+        None
     }
-    if let Some(section) = section {
-        section.finish(&mut files);
+
+    pub fn finish(self) -> Option<(String, FileSides)> {
+        self.section.and_then(DiffSection::finish)
     }
-    files
+}
+
+fn parse_range(range: &str) -> Option<(usize, usize)> {
+    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+    Some((start.parse().ok()?, count.parse().ok()?))
+}
+
+/// Parses `@@ -1,3 +1,4 @@`, requiring the hunk to start at the beginning of both files.
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let ranges = line.strip_prefix("@@ -")?.split(" @@").next()?;
+    let (old, new) = ranges.split_once(" +")?;
+    let (old_start, old_count) = parse_range(old)?;
+    let (new_start, new_count) = parse_range(new)?;
+    let starts_at_beginning = |start: usize, count: usize| start == 1 || (start == 0 && count == 0);
+    (starts_at_beginning(old_start, old_count) && starts_at_beginning(new_start, new_count))
+        .then_some((old_count, new_count))
 }
 
 pub struct JjOutput {
@@ -697,6 +728,68 @@ pub async fn run(binary: &Path, cwd: &Path, args: &[String]) -> Result<JjOutput>
     })
 }
 
+/// Like [`run`], but hands stdout to `on_line` one line at a time (including the trailing
+/// newline) as jj produces it, so large output is never held in memory at once.
+pub async fn run_streaming(
+    binary: &Path,
+    cwd: &Path,
+    args: &[String],
+    mut on_line: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    use futures::{AsyncBufReadExt as _, AsyncReadExt as _};
+    use util::ResultExt as _;
+
+    let mut command = util::command::new_command(binary);
+    command
+        .current_dir(cwd)
+        .args(base_args())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "failed to run {}. Make sure Jujutsu is installed and on your PATH",
+            binary.display()
+        )
+    })?;
+    let stdout = child.stdout.take().context("jj stdout was not captured")?;
+    let stderr = child.stderr.take().context("jj stderr was not captured")?;
+    let read_stdout = async {
+        let mut reader = futures::io::BufReader::new(stdout);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).await? == 0 {
+                return anyhow::Ok(());
+            }
+            on_line(&line)?;
+        }
+    };
+    // Stderr is drained concurrently so a chatty jj can't block on a full pipe.
+    let read_stderr = async {
+        let mut stderr_bytes = Vec::new();
+        futures::io::BufReader::new(stderr)
+            .read_to_end(&mut stderr_bytes)
+            .await?;
+        anyhow::Ok(stderr_bytes)
+    };
+    let (stdout_result, stderr_result) = futures::join!(read_stdout, read_stderr);
+    if let Err(error) = stdout_result {
+        child.kill().log_err();
+        return Err(error);
+    }
+    let status = child.status().await?;
+    let stderr = String::from_utf8_lossy(&stderr_result?).trim().to_string();
+    if !status.success() {
+        if stderr.is_empty() {
+            bail!("jj {} failed with {}", args.join(" "), status);
+        }
+        bail!("{stderr}");
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +916,24 @@ mod tests {
             graph.index_of_commit("c540bc121333c811a1a38e3e97e5e5bae838c02d"),
             Some(1)
         );
+    }
+
+    #[test]
+    fn caps_file_lists_of_huge_changes() {
+        let file = |index: usize| FileChange {
+            status: FileStatus::Modified,
+            source_path: format!("f{index}"),
+            path: format!("f{index}"),
+        };
+        let mut details = ChangeDetails {
+            files: (0..5).map(file).collect(),
+            ..ChangeDetails::default()
+        };
+        details.cap_files(5);
+        assert_eq!((details.files.len(), details.omitted_files), (5, 0));
+        details.cap_files(2);
+        assert_eq!(details.files, vec![file(0), file(1)]);
+        assert_eq!(details.omitted_files, 3);
     }
 
     #[test]
@@ -1126,7 +1237,7 @@ mod tests {
                 let output =
                     jj(&["log", "--no-graph", "-r", commit_id, "-T", DETAILS_TEMPLATE]).await;
                 let details = parse_details(&output.stdout_text()).unwrap();
-                let output = jj(&[
+                let diff_args = [
                     "diff",
                     "--git",
                     "--context",
@@ -1135,9 +1246,25 @@ mod tests {
                     parent_id,
                     "--to",
                     commit_id,
-                ])
-                .await;
+                ];
+                let output = jj(&diff_args).await;
                 let mut sides = parse_full_git_diff(&output.stdout);
+
+                let mut parser = FullGitDiffParser::default();
+                let mut streamed = std::collections::HashMap::default();
+                run_streaming(binary, &directory, &diff_args.map(str::to_string), |line| {
+                    if let Some((header, file_sides)) = parser.push_line(line) {
+                        streamed.insert(header, file_sides);
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                if let Some((header, file_sides)) = parser.finish() {
+                    streamed.insert(header, file_sides);
+                }
+                assert_eq!(streamed, sides, "streamed and buffered diffs differ");
+
                 let mut rebuilt = 0;
                 for file in &details.files {
                     let Some(sides) = sides.remove(&git_diff_header(file)) else {

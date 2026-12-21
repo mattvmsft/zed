@@ -90,5 +90,11 @@ In [Restricted Mode](./worktree-trust.md), the panel does not run `jj` until you
 - Only local projects are supported. The panel is not available in remote development or collaboration projects.
 - The panel shows the first folder of a multi-folder project.
 - Diffs of merge changes compare against the first parent.
+- For a change touching more than 5,000 files, the file list shows the first 5,000. Click the change to open the diff of every file.
 - Merge tools, and splitting merge or conflicted changes, run in a terminal rather than in the editor.
 - The panel does not integrate with GitHub pull requests.
+
+## Temporary Files {#temporary-files}
+
+To show diffs of past changes, the panel writes the two versions of each file to `zed-jj-panel` in your system's temporary folder.
+Folders that aren't open in a diff tab are deleted after 24 hours.
