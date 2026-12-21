@@ -29,7 +29,7 @@ use project::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -240,6 +240,7 @@ pub struct JjPanel {
     load_task: Task<()>,
     details_task: Task<()>,
     prefetch_task: Task<()>,
+    conflict_sync_task: Task<()>,
     operation_task: Task<()>,
     watch_task: Task<()>,
     serialization_task: Task<()>,
@@ -342,6 +343,7 @@ impl JjPanel {
                 load_task: Task::ready(()),
                 details_task: Task::ready(()),
                 prefetch_task: Task::ready(()),
+                conflict_sync_task: Task::ready(()),
                 operation_task: Task::ready(()),
                 watch_task: Task::ready(()),
                 serialization_task: Task::ready(()),
@@ -513,6 +515,7 @@ impl JjPanel {
             self.details = None;
             self.details_cache.clear();
             self.prefetch_task = Task::ready(());
+            self.set_external_conflicts(HashSet::default(), cx);
             self.selection = None;
             self.trunk = None;
             self.watch_task = Task::ready(());
@@ -640,12 +643,60 @@ impl JjPanel {
             .changes
             .iter()
             .map(|change| change.commit_id.as_str())
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<HashSet<_>>();
         self.details_cache
             .retain(|commit_id, _| graph_commits.contains(commit_id.as_str()));
         self.load_details(cx);
         self.prefetch_details(cx);
+        self.sync_external_conflicts(cx);
         cx.notify();
+    }
+
+    /// Reports the working copy's conflicted files to the project, so the editor offers its
+    /// inline conflict resolution for them as it does for Git's unmerged files.
+    fn sync_external_conflicts(&mut self, cx: &mut Context<Self>) {
+        let working_copy = self
+            .graph
+            .working_copy_index()
+            .and_then(|index| self.graph.changes.get(index));
+        let (Some(root), Some(working_copy)) = (self.root(), working_copy) else {
+            self.set_external_conflicts(HashSet::default(), cx);
+            return;
+        };
+        if !working_copy.has_conflict {
+            self.conflict_sync_task = Task::ready(());
+            self.set_external_conflicts(HashSet::default(), cx);
+            return;
+        }
+        let commit_id = working_copy.commit_id.clone();
+        self.conflict_sync_task = cx.spawn(async move |this, cx| {
+            let paths = cx
+                .background_spawn({
+                    let root = root.clone();
+                    async move { conflicted_paths(&root, &commit_id).await }
+                })
+                .await;
+            let paths = match paths {
+                Ok(paths) => paths
+                    .iter()
+                    .filter_map(|path| jj::safe_relative_path(path))
+                    .map(|relative| root.join(relative))
+                    .collect(),
+                Err(error) => {
+                    log::error!("failed to list conflicted files: {error:#}");
+                    return;
+                }
+            };
+            this.update(cx, |this, cx| this.set_external_conflicts(paths, cx))
+                .ok();
+        });
+    }
+
+    fn set_external_conflicts(&self, paths: HashSet<PathBuf>, cx: &mut Context<Self>) {
+        let git_store = self.project.read(cx).git_store().clone();
+        git_store.update(cx, |git_store, cx| {
+            git_store.set_external_conflicts(paths, cx)
+        });
     }
 
     fn selected_change(&self) -> Option<&jj::Change> {

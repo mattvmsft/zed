@@ -121,6 +121,9 @@ pub struct GitStore {
     buffer_ids_by_index_text_buffer_id: HashMap<BufferId, BufferId>,
     shared_diffs: HashMap<proto::PeerId, HashMap<BufferId, SharedDiffs>>,
     object_read_limiter: Arc<Semaphore>,
+    /// Absolute paths that another version control system (such as Jujutsu) reports as
+    /// conflicted, so their conflict markers get the same handling as Git's unmerged files.
+    external_conflicts: HashSet<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1204,6 +1207,7 @@ impl GitStore {
             object_read_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_OBJECT_READS)),
             diffs: HashMap::default(),
             buffer_ids_by_index_text_buffer_id: HashMap::default(),
+            external_conflicts: HashSet::default(),
         }
     }
 
@@ -2262,6 +2266,55 @@ impl GitStore {
             .is_some_and(|diff_state| diff_state.read(cx).index_matches_head())
     }
 
+    /// Replaces the set of absolute paths that a version control system other than Git reports as
+    /// conflicted. Buffers for those paths have their conflict markers parsed, as Git's unmerged
+    /// files do, so the editor offers to resolve each conflict.
+    pub fn set_external_conflicts(&mut self, paths: HashSet<PathBuf>, cx: &mut Context<Self>) {
+        if self.external_conflicts == paths {
+            return;
+        }
+        self.external_conflicts = paths;
+        for (buffer_id, diff) in &self.diffs {
+            let Some(buffer) = self.buffer_store.read(cx).get(*buffer_id) else {
+                continue;
+            };
+            let has_conflict = self.has_external_conflict(*buffer_id, cx)
+                || self
+                    .repository_and_path_for_buffer_id(*buffer_id, cx)
+                    .is_some_and(|(repo, path)| repo.read(cx).snapshot.has_conflict(&path));
+            diff.update(cx, |diff, cx| {
+                let Some(conflict_set) = diff.conflict_set.as_ref().and_then(|set| set.upgrade())
+                else {
+                    return;
+                };
+                let changed = conflict_set.update(cx, |conflict_set, cx| {
+                    conflict_set.set_has_conflict(has_conflict, cx)
+                });
+                if changed {
+                    // The parse runs in a task owned by the buffer's state; nothing awaits it here.
+                    drop(diff.reparse_conflict_markers(buffer.read(cx).text_snapshot(), cx));
+                }
+            });
+        }
+    }
+
+    fn has_external_conflict(&self, buffer_id: BufferId, cx: &App) -> bool {
+        if self.external_conflicts.is_empty() {
+            return false;
+        }
+        self.buffer_store
+            .read(cx)
+            .get(buffer_id)
+            .and_then(|buffer| {
+                buffer
+                    .read(cx)
+                    .file()?
+                    .as_local()
+                    .map(|file| file.abs_path(cx))
+            })
+            .is_some_and(|path| self.external_conflicts.contains(&path))
+    }
+
     pub fn open_conflict_set(
         &mut self,
         buffer: Entity<Buffer>,
@@ -2291,7 +2344,8 @@ impl GitStore {
 
         let is_unmerged = self
             .repository_and_path_for_buffer_id(buffer_id, cx)
-            .is_some_and(|(repo, path)| repo.read(cx).snapshot.has_conflict(&path));
+            .is_some_and(|(repo, path)| repo.read(cx).snapshot.has_conflict(&path))
+            || self.has_external_conflict(buffer_id, cx);
         let git_store = cx.weak_entity();
         let buffer_git_state = self
             .diffs
@@ -2694,7 +2748,8 @@ impl GitStore {
                     if let Some(conflict_set) = &diff.conflict_set {
                         let conflict_status_changed =
                             conflict_set.update(cx, |conflict_set, cx| {
-                                let has_conflict = repo_snapshot.has_conflict(&repo_path);
+                                let has_conflict = repo_snapshot.has_conflict(&repo_path)
+                                    || self.has_external_conflict(*buffer_id, cx);
                                 conflict_set.set_has_conflict(has_conflict, cx)
                             })?;
                         if conflict_status_changed {

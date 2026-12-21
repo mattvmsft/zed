@@ -307,6 +307,55 @@ mod conflict_set_tests {
     }
 
     #[gpui::test]
+    async fn test_external_conflicts(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+        });
+        let fs = FakeFs::new(executor);
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                "a.txt": "<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (git_store, buffer) = project.update(cx, |project, cx| {
+            (
+                project.git_store().clone(),
+                project.open_local_buffer(path!("/project/a.txt"), cx),
+            )
+        });
+        let buffer = buffer.await.unwrap();
+        let conflict_set = git_store
+            .update(cx, |git_store, cx| {
+                git_store.open_conflict_set(buffer.clone(), cx)
+            })
+            .await;
+        let conflict_count = |cx: &mut TestAppContext| {
+            conflict_set.read_with(cx, |conflict_set, _| {
+                conflict_set.snapshot().conflicts.len()
+            })
+        };
+        assert_eq!(conflict_count(cx), 0);
+
+        git_store.update(cx, |git_store, cx| {
+            git_store.set_external_conflicts(
+                [std::path::PathBuf::from(path!("/project/a.txt"))].into(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(conflict_count(cx), 1);
+
+        git_store.update(cx, |git_store, cx| {
+            git_store.set_external_conflicts(Default::default(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(conflict_count(cx), 0);
+    }
+
+    #[gpui::test]
     async fn test_conflict_updates(executor: BackgroundExecutor, cx: &mut TestAppContext) {
         cx.update(|cx| {
             settings::init(cx);

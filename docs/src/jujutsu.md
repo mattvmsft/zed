@@ -58,7 +58,8 @@ jj rejects those operations, and the panel shows jj's message below the graph.
 Conflicted changes are marked with `×` and a red `conflict` label, and the panel lists their conflicted files.
 Conflicts are written to files with Git-style markers (`<<<<<<<`, `=======`, `>>>>>>>`).
 
-- In the working-copy change, click a conflicted file to open it and edit the markers. jj records the resolution the next time it takes a snapshot.
+- In the working-copy change, click a conflicted file to open it. Each conflict gets **Use …** buttons for either side and **Use Both**, as Git merge conflicts do, or you can edit the markers yourself. jj records the resolution the next time it takes a snapshot.
+  The buttons need Git-style markers. The panel's own commands write them, so for conflicts created by `jj` commands run elsewhere, set `ui.conflict-marker-style = "git"` in your jj configuration.
 - To resolve a conflict in an earlier change, choose **Resolve in New Change on Top**, resolve the files there, then squash the result into the conflicted change.
 - Right-click a conflicted file and choose **Keep Our Side…** or **Keep Their Side…** to resolve it with one side, after confirmation.
 - Choose **Resolve in Merge Tool…** on a conflicted change to run `jj resolve` in a terminal with your configured merge tool.
