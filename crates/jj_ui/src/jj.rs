@@ -503,6 +503,145 @@ pub fn combine_descriptions(destination: &str, source: &str) -> String {
     }
 }
 
+/// Context large enough that every hunk of `jj diff --git` covers its whole file.
+pub const FULL_CONTEXT_LINES: &str = "100000000";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileSides {
+    pub old: Vec<u8>,
+    pub new: Vec<u8>,
+}
+
+/// The `diff --git` header that `jj diff --git` prints for a file.
+pub fn git_diff_header(file: &FileChange) -> String {
+    format!("diff --git a/{} b/{}", file.source_path, file.path)
+}
+
+/// Rebuilds both sides of every file in `jj diff --git` output generated with
+/// [`FULL_CONTEXT_LINES`], keyed by each file's [`git_diff_header`]. Files whose contents can't be
+/// recovered from the diff (binary files, and renames or mode changes without content changes)
+/// are omitted, so callers must fall back to reading them directly.
+pub fn parse_full_git_diff(output: &[u8]) -> std::collections::HashMap<String, FileSides> {
+    #[derive(Default)]
+    struct Section {
+        header: String,
+        sides: FileSides,
+        is_creation_or_deletion: bool,
+        hunk_count: usize,
+        remaining_old: usize,
+        remaining_new: usize,
+        last_line_sides: (bool, bool),
+        is_recoverable: bool,
+    }
+
+    impl Section {
+        fn finish(self, files: &mut std::collections::HashMap<String, FileSides>) {
+            let has_content =
+                self.hunk_count == 1 || (self.hunk_count == 0 && self.is_creation_or_deletion);
+            if self.is_recoverable
+                && has_content
+                && self.remaining_old == 0
+                && self.remaining_new == 0
+            {
+                files.insert(self.header, self.sides);
+            }
+        }
+    }
+
+    fn parse_range(range: &str) -> Option<(usize, usize)> {
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    }
+
+    /// Parses `@@ -1,3 +1,4 @@`, requiring the hunk to start at the beginning of both files.
+    fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+        let ranges = line.strip_prefix("@@ -")?.split(" @@").next()?;
+        let (old, new) = ranges.split_once(" +")?;
+        let (old_start, old_count) = parse_range(old)?;
+        let (new_start, new_count) = parse_range(new)?;
+        let starts_at_beginning =
+            |start: usize, count: usize| start == 1 || (start == 0 && count == 0);
+        (starts_at_beginning(old_start, old_count) && starts_at_beginning(new_start, new_count))
+            .then_some((old_count, new_count))
+    }
+
+    let mut files = std::collections::HashMap::default();
+    let mut section: Option<Section> = None;
+    for line in output.split_inclusive(|&byte| byte == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            if let Some(section) = section.take() {
+                section.finish(&mut files);
+            }
+            let header = line.strip_suffix(b"\n").unwrap_or(line);
+            section = Some(Section {
+                header: String::from_utf8_lossy(header).into_owned(),
+                is_recoverable: true,
+                ..Section::default()
+            });
+            continue;
+        }
+        let Some(section) = section.as_mut() else {
+            continue;
+        };
+        if !section.is_recoverable {
+            continue;
+        }
+        let in_hunk = section.hunk_count > 0;
+        match line.first() {
+            Some(b' ') | Some(b'-') | Some(b'+') if in_hunk => {
+                let content = &line[1..];
+                let (old, new) = match line[0] {
+                    b' ' => (true, true),
+                    b'-' => (true, false),
+                    _ => (false, true),
+                };
+                if (old && section.remaining_old == 0) || (new && section.remaining_new == 0) {
+                    section.is_recoverable = false;
+                    continue;
+                }
+                if old {
+                    section.sides.old.extend_from_slice(content);
+                    section.remaining_old -= 1;
+                }
+                if new {
+                    section.sides.new.extend_from_slice(content);
+                    section.remaining_new -= 1;
+                }
+                section.last_line_sides = (old, new);
+            }
+            Some(b'\\') if in_hunk => {
+                let (old, new) = section.last_line_sides;
+                if old && section.sides.old.pop() != Some(b'\n') {
+                    section.is_recoverable = false;
+                }
+                if new && section.sides.new.pop() != Some(b'\n') {
+                    section.is_recoverable = false;
+                }
+            }
+            _ if line.starts_with(b"@@ ") => {
+                match parse_hunk_header(&String::from_utf8_lossy(line)) {
+                    Some((old_count, new_count)) if section.hunk_count == 0 => {
+                        section.hunk_count = 1;
+                        section.remaining_old = old_count;
+                        section.remaining_new = new_count;
+                    }
+                    _ => section.is_recoverable = false,
+                }
+            }
+            _ if in_hunk => section.is_recoverable = false,
+            _ if line.starts_with(b"new file mode ") || line.starts_with(b"deleted file mode ") => {
+                section.is_creation_or_deletion = true;
+            }
+            _ if line.starts_with(b"Binary files ") => section.is_recoverable = false,
+            _ => {}
+        }
+    }
+    if let Some(section) = section {
+        section.finish(&mut files);
+    }
+    files
+}
+
 pub struct JjOutput {
     pub stdout: Vec<u8>,
     pub stderr: String,
@@ -980,6 +1119,75 @@ mod tests {
             assert_eq!(parse_path_list(&output.stdout_text()), vec!["m.txt"]);
             let conflict_text = std::fs::read_to_string(directory.join("m.txt")).unwrap();
             assert!(conflict_text.starts_with("<<<<<<<"), "{conflict_text}");
+
+            // Every file the diff view can rebuild from one full-context diff must match what
+            // `jj file show` reports for each side.
+            let assert_diff_sides_match = async |commit_id: &str, parent_id: &str| -> usize {
+                let output =
+                    jj(&["log", "--no-graph", "-r", commit_id, "-T", DETAILS_TEMPLATE]).await;
+                let details = parse_details(&output.stdout_text()).unwrap();
+                let output = jj(&[
+                    "diff",
+                    "--git",
+                    "--context",
+                    FULL_CONTEXT_LINES,
+                    "--from",
+                    parent_id,
+                    "--to",
+                    commit_id,
+                ])
+                .await;
+                let mut sides = parse_full_git_diff(&output.stdout);
+                let mut rebuilt = 0;
+                for file in &details.files {
+                    let Some(sides) = sides.remove(&git_diff_header(file)) else {
+                        continue;
+                    };
+                    let show = async |revision: &str, path: &str| {
+                        jj(&["file", "show", "-r", revision, "--", &file_pattern(path)])
+                            .await
+                            .stdout
+                    };
+                    let expected_old = match file.status {
+                        FileStatus::Added => Vec::new(),
+                        _ => show(parent_id, &file.source_path).await,
+                    };
+                    let expected_new = match file.status {
+                        FileStatus::Removed => Vec::new(),
+                        _ => show(commit_id, &file.path).await,
+                    };
+                    assert_eq!(sides.old, expected_old, "old side of {}", file.path);
+                    assert_eq!(sides.new, expected_new, "new side of {}", file.path);
+                    rebuilt += 1;
+                }
+                rebuilt
+            };
+            assert_eq!(
+                assert_diff_sides_match(&conflicted.commit_id, &left).await,
+                1
+            );
+
+            jj(&["new", "root()", "--message=diff base"]).await;
+            std::fs::create_dir_all(directory.join("sub dir")).unwrap();
+            std::fs::write(directory.join("sub dir/a b.txt"), "one\ntwo\nthree\n").unwrap();
+            std::fs::write(directory.join("crlf.txt"), "x\r\ny\r\n").unwrap();
+            std::fs::write(directory.join("no newline.txt"), "a\nb").unwrap();
+            std::fs::write(directory.join("binary.dat"), [0u8, 1, 2, 3]).unwrap();
+            std::fs::write(directory.join("gone.txt"), "bye\n").unwrap();
+            std::fs::write(directory.join("moved.txt"), "same\nlines\nhere\n").unwrap();
+            let diff_base = log().await.changes[0].commit_id.clone();
+            jj(&["new", "--message=diff edit"]).await;
+            std::fs::write(directory.join("sub dir/a b.txt"), "one\n2\nthree\n").unwrap();
+            std::fs::write(directory.join("crlf.txt"), "x\r\nz\r\n").unwrap();
+            std::fs::write(directory.join("no newline.txt"), "a\nc").unwrap();
+            std::fs::write(directory.join("binary.dat"), [0u8, 1, 2, 4]).unwrap();
+            std::fs::remove_file(directory.join("gone.txt")).unwrap();
+            std::fs::rename(directory.join("moved.txt"), directory.join("renamed.txt")).unwrap();
+            std::fs::write(directory.join("new.txt"), "n\n").unwrap();
+            std::fs::write(directory.join("empty.txt"), "").unwrap();
+            let diff_edit = log().await.changes[0].commit_id.clone();
+            // Everything except the binary file and the content-less rename is rebuilt.
+            assert_eq!(assert_diff_sides_match(&diff_edit, &diff_base).await, 6);
 
             let output = jj(&["log", "--no-graph", "-r", "trunk()", "-T", TRUNK_TEMPLATE]).await;
             assert_eq!(parse_trunk(&output.stdout_text()), None);

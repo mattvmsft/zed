@@ -26,6 +26,7 @@ To show a different set of changes, click the revset button in the toolbar and e
 Leave the revset empty to return to jj's default log.
 
 The graph refreshes when files in your project change and whenever any `jj` command records an operation, including commands you run in a terminal.
+Changes to ignored files, such as build output, don't trigger a refresh, because jj doesn't track them.
 After each refresh, the panel loads the file lists of the changes in the graph in the background, starting with the top rows, so selecting a change usually shows its files immediately.
 
 ## Working with Changes {#working-with-changes}
@@ -71,7 +72,7 @@ The panel only pushes when you ask it to:
 
 - **Push "bookmark"…** pushes one bookmark.
 - **Push as New Bookmark…** pushes a change under a bookmark that jj generates.
-- **Ship to "main@origin"…** (named after the remote bookmark that `trunk()` resolves to) moves that bookmark forward to the selected change and pushes it. jj refuses to move the bookmark backwards or sideways.
+- **Ship to "main@origin"…** (named after the remote bookmark that `trunk()` resolves to) moves that bookmark forward to the selected change and pushes it, along with any of its ancestors that aren't in trunk yet. If the change isn't on top of trunk, the panel offers to rebase it onto trunk first, so shipping never discards commits from the remote. Shipping stops before pushing if any of the changes are conflicted, including conflicts caused by that rebase.
 
 Before every push, the panel shows the output of `jj git push --dry-run` and waits for you to confirm.
 

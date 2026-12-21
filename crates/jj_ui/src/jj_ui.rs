@@ -24,7 +24,7 @@ use gpui::{
 };
 use jj::{ChangeDetails, FileChange, FileStatus, GraphRowKind, LogGraph, Trunk};
 use project::{
-    Project, WorktreeId,
+    Project, UpdatedEntriesSet, Worktree, WorktreeId,
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ use std::{
 };
 use task::{RevealStrategy, SpawnInTerminal, TaskId};
 use ui::{ContextMenu, ContextMenuEntry, Tooltip, prelude::*};
-use util::ResultExt as _;
+use util::{ResultExt as _, rel_path::RelPath};
 use workspace::{
     OpenOptions, OpenVisible, ToggleWorktreeSecurity, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -399,13 +399,30 @@ impl JjPanel {
             project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_) => {
                 self.reload_repository(cx)
             }
-            project::Event::WorktreeUpdatedEntries(worktree_id, _)
+            project::Event::WorktreeUpdatedEntries(worktree_id, changes)
                 if Some(*worktree_id) == self.worktree_id =>
             {
-                self.schedule_refresh(cx)
+                if self.affects_working_copy(*worktree_id, changes, cx) {
+                    self.schedule_refresh(cx)
+                }
             }
             _ => {}
         }
+    }
+
+    fn affects_working_copy(
+        &self,
+        worktree_id: WorktreeId,
+        changes: &UpdatedEntriesSet,
+        cx: &App,
+    ) -> bool {
+        let Some(worktree) = self.project.read(cx).worktree_for_id(worktree_id, cx) else {
+            return true;
+        };
+        changes_affect_working_copy(
+            worktree.read(cx),
+            changes.iter().map(|(path, _, _)| path.as_ref()),
+        )
     }
 
     fn root(&self) -> Option<PathBuf> {
@@ -565,23 +582,27 @@ impl JjPanel {
         self.load_task = cx.spawn(async move |this, cx| {
             let (graph, trunk) = cx
                 .background_spawn(async move {
-                    let graph = run_jj(root.clone(), log_args)
-                        .await
-                        .and_then(|output| jj::parse_log(&output.stdout_text()));
-                    let trunk = run_jj(
-                        root,
-                        strings(&[
-                            "log",
-                            "--no-graph",
-                            "-r",
-                            "trunk()",
-                            "-T",
-                            jj::TRUNK_TEMPLATE,
-                        ]),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|output| jj::parse_trunk(&output.stdout_text()));
+                    // trunk() names a remote bookmark, which a working-copy snapshot can't move,
+                    // so it skips the snapshot and runs alongside the log instead of after it.
+                    let (graph, trunk) = futures::join!(
+                        run_jj(root.clone(), log_args),
+                        run_jj(
+                            root,
+                            strings(&[
+                                "--ignore-working-copy",
+                                "log",
+                                "--no-graph",
+                                "-r",
+                                "trunk()",
+                                "-T",
+                                jj::TRUNK_TEMPLATE,
+                            ]),
+                        )
+                    );
+                    let graph = graph.and_then(|output| jj::parse_log(&output.stdout_text()));
+                    let trunk = trunk
+                        .ok()
+                        .and_then(|output| jj::parse_trunk(&output.stdout_text()));
                     (graph, trunk)
                 })
                 .await;
@@ -1295,13 +1316,18 @@ impl JjPanel {
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let (old_path, new_path) = cx
-                    .background_spawn(materialize_diff(
-                        root,
-                        commit_id,
-                        parent,
-                        file,
-                        is_working_copy,
-                    ))
+                    .background_spawn(async move {
+                        let sides = fetch_diff_sides(
+                            &root,
+                            parent.as_deref(),
+                            &commit_id,
+                            std::slice::from_ref(&file),
+                        )
+                        .await
+                        .remove(&jj::git_diff_header(&file));
+                        materialize_diff(root, commit_id, parent, file, sides, is_working_copy)
+                            .await
+                    })
                     .await?;
                 cx.update(|window, cx| {
                     FileDiffView::open(old_path, new_path, None, workspace, window, cx)
@@ -1364,13 +1390,18 @@ impl JjPanel {
                                         .files
                                 }
                             };
+                            let mut sides =
+                                fetch_diff_sides(&root, parent.as_deref(), &commit_id, &files)
+                                    .await;
                             futures::stream::iter(files)
                                 .map(|file| {
+                                    let file_sides = sides.remove(&jj::git_diff_header(&file));
                                     materialize_diff(
                                         root.clone(),
                                         commit_id.clone(),
                                         parent.clone(),
                                         file,
+                                        file_sides,
                                         is_working_copy,
                                     )
                                 })
@@ -1876,8 +1907,10 @@ impl JjPanel {
         self.deploy_menu(menu, position, window, cx);
     }
 
-    /// Moves the trunk bookmark forward to a change, then pushes it after confirmation. The
-    /// bookmark move refuses to go backwards or sideways, so remote history is never discarded.
+    /// Ships a change by moving the trunk bookmark to it and pushing after confirmation. A change
+    /// that isn't on top of trunk is rebased onto it first, so the push is always a fast-forward
+    /// of the remote bookmark and never discards remote history. Shipping stops before anything
+    /// is pushed if the changes are conflicted.
     fn ship(
         &mut self,
         commit_id: &str,
@@ -1885,63 +1918,120 @@ impl JjPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = self.root() else {
+        let (Some(root), Some(change)) = (self.root(), self.change(commit_id)) else {
             return;
         };
-        let title = self
-            .change(commit_id)
-            .map(|change| change.title())
-            .unwrap_or_default();
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!(
-                "Move \"{}\" to {title} and push it to {}?",
-                trunk.bookmark, trunk.remote
-            ),
-            Some("The push is shown for confirmation before anything is sent."),
-            &["Move Bookmark", "Cancel"],
-            cx,
-        );
+        if let Some(running) = &self.operation {
+            self.set_status(format!("Wait for \"{running}\" to finish"), true, cx);
+            return;
+        }
+        let title = change.title();
+        let change_id = change.change_id.clone();
         let commit_id = commit_id.to_string();
         let trunk = trunk.clone();
         cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(0) {
-                return;
-            }
-            let moved = cx
-                .background_spawn(run_jj(
+            let result = async {
+                let plan = cx
+                    .background_spawn(ship_plan(root.clone(), commit_id.clone()))
+                    .await?;
+                if plan.change_count == 0 {
+                    anyhow::bail!(
+                        "{title} is already part of {}@{}",
+                        trunk.bookmark,
+                        trunk.remote
+                    );
+                }
+                if plan.has_conflicts {
+                    anyhow::bail!("resolve the conflicts in the changes being shipped first");
+                }
+                let changes = if plan.change_count == 1 {
+                    "1 change".to_string()
+                } else {
+                    format!("{} changes", plan.change_count)
+                };
+                let (message, detail, confirm) = if plan.is_on_trunk {
+                    (
+                        format!(
+                            "Ship {changes} by moving \"{}\" to {title}?",
+                            trunk.bookmark
+                        ),
+                        format!(
+                            "The push to {} is shown for confirmation before anything is sent.",
+                            trunk.remote
+                        ),
+                        "Move Bookmark",
+                    )
+                } else {
+                    (
+                        format!(
+                            "{title} isn't on top of {}@{}. Rebase {changes} onto it and ship?",
+                            trunk.bookmark, trunk.remote
+                        ),
+                        "Shipping stops before pushing if the rebase causes conflicts, and Undo \
+                         restores the original changes. The push is shown for confirmation \
+                         before anything is sent."
+                            .to_string(),
+                        "Rebase and Ship",
+                    )
+                };
+                let answer = this.update_in(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        &message,
+                        Some(&detail),
+                        &[confirm, "Cancel"],
+                        cx,
+                    )
+                })?;
+                if answer.await != Ok(0) {
+                    return anyhow::Ok(());
+                }
+                let ship_commit = if plan.is_on_trunk {
+                    commit_id
+                } else {
+                    let rebased = cx
+                        .background_spawn(rebase_onto_trunk(root.clone(), commit_id, change_id))
+                        .await;
+                    this.update(cx, |this, cx| this.refresh(cx))?;
+                    rebased?
+                };
+                cx.background_spawn(run_jj(
                     root,
                     vec![
                         "bookmark".to_string(),
                         "set".to_string(),
                         "-r".to_string(),
-                        commit_id,
+                        ship_commit,
                         "--".to_string(),
                         trunk.bookmark.clone(),
                     ],
                 ))
-                .await;
-            this.update_in(cx, |this, window, cx| match moved {
-                Ok(_) => this.push(
-                    vec![
-                        "--bookmark".to_string(),
-                        jj::exact_pattern(&trunk.bookmark),
-                        format!("--remote={}", trunk.remote),
-                    ],
-                    format!("\"{}\" to {}", trunk.bookmark, trunk.remote),
-                    window,
-                    cx,
-                ),
-                Err(error) => {
+                .await?;
+                this.update_in(cx, |this, window, cx| {
+                    this.push(
+                        vec![
+                            "--bookmark".to_string(),
+                            jj::exact_pattern(&trunk.bookmark),
+                            format!("--remote={}", trunk.remote),
+                        ],
+                        format!("\"{}\" to {}", trunk.bookmark, trunk.remote),
+                        window,
+                        cx,
+                    )
+                })?;
+                anyhow::Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                this.update(cx, |this, cx| {
                     this.set_status(format!("Ship failed: {error:#}"), true, cx);
                     this.refresh(cx);
-                }
-            })
-            .ok();
+                })
+                .ok();
+            }
         })
         .detach();
     }
-
     fn deploy_file_menu(
         &mut self,
         file: FileChange,
@@ -3546,6 +3636,7 @@ async fn materialize_diff(
     commit_id: String,
     parent: Option<String>,
     file: FileChange,
+    sides: Option<jj::FileSides>,
     is_working_copy: bool,
 ) -> Result<(PathBuf, PathBuf)> {
     let relative = jj::safe_relative_path(&file.path).context("unsupported file path")?;
@@ -3556,8 +3647,13 @@ async fn materialize_diff(
         .join(commit_id.get(..12).unwrap_or(&commit_id));
 
     let old_path = directory.join("before").join(source_relative);
-    let old_content = match (&parent, file.status) {
-        (Some(parent), status) if status != FileStatus::Added => {
+    let (old_side, new_side) = match sides {
+        Some(sides) => (Some(sides.old), Some(sides.new)),
+        None => (None, None),
+    };
+    let old_content = match (old_side, &parent, file.status) {
+        (Some(content), _, _) => content,
+        (None, Some(parent), status) if status != FileStatus::Added => {
             file_content(&root, parent, &file.source_path).await?
         }
         _ => Vec::new(),
@@ -3568,10 +3664,10 @@ async fn materialize_diff(
         root.join(relative)
     } else {
         let new_path = directory.join("after").join(relative);
-        let new_content = if file.status == FileStatus::Removed {
-            Vec::new()
-        } else {
-            file_content(&root, &commit_id, &file.path).await?
+        let new_content = match new_side {
+            Some(content) => content,
+            None if file.status == FileStatus::Removed => Vec::new(),
+            None => file_content(&root, &commit_id, &file.path).await?,
         };
         write_snapshot(&new_path, &new_content)?;
         new_path
@@ -3588,6 +3684,104 @@ fn write_snapshot(path: &Path, content: &[u8]) -> Result<()> {
     write_file(path, content)
 }
 
+/// jj only snapshots files that aren't ignored, so changes confined to ignored paths (such as build
+/// output) or to jj's and Git's own storage can't change the graph. jj operations are picked up
+/// separately by [`JjPanel::watch_operations`].
+fn changes_affect_working_copy<'a>(
+    worktree: &Worktree,
+    mut paths: impl Iterator<Item = &'a RelPath>,
+) -> bool {
+    paths.any(|path| {
+        let in_vcs_storage = path
+            .components()
+            .next()
+            .is_some_and(|component| component == ".jj" || component == ".git");
+        !in_vcs_storage && !worktree.is_path_ignored(path)
+    })
+}
+
+struct ShipPlan {
+    /// Changes that become part of trunk: the change and its ancestors that aren't in trunk yet.
+    change_count: usize,
+    has_conflicts: bool,
+    is_on_trunk: bool,
+}
+
+async fn ship_plan(root: PathBuf, commit_id: String) -> Result<ShipPlan> {
+    let to_ship = format!("trunk()..{commit_id}");
+    let off_trunk = format!("{commit_id} ~ trunk()::");
+    let (to_ship, off_trunk) = futures::join!(
+        run_jj(
+            root.clone(),
+            strings(&[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                &to_ship,
+                "-T",
+                r#"if(conflict, "c", "n") ++ "\n""#,
+            ]),
+        ),
+        run_jj(
+            root,
+            strings(&[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                &off_trunk,
+                "-T",
+                r#""x""#,
+            ]),
+        )
+    );
+    let to_ship = to_ship?.stdout_text();
+    Ok(ShipPlan {
+        change_count: to_ship.lines().count(),
+        has_conflicts: to_ship.lines().any(|line| line == "c"),
+        is_on_trunk: off_trunk?.stdout_text().is_empty(),
+    })
+}
+
+/// Rebases a change's branch onto trunk and returns the change's new commit, failing if the
+/// rebase left any of the changes to ship conflicted.
+async fn rebase_onto_trunk(root: PathBuf, commit_id: String, change_id: String) -> Result<String> {
+    anyhow::ensure!(
+        !change_id.is_empty() && change_id.bytes().all(|byte| byte.is_ascii_lowercase()),
+        "unexpected change id {change_id:?}"
+    );
+    run_jj(
+        root.clone(),
+        strings(&["rebase", "-b", &commit_id, "--onto", "trunk()"]),
+    )
+    .await?;
+    let output = run_jj(
+        root.clone(),
+        strings(&[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            &format!("change_id({change_id})"),
+            "-T",
+            r#"commit_id ++ "\n""#,
+        ]),
+    )
+    .await?;
+    let commits = output.stdout_text();
+    let [new_commit] = commits.lines().collect::<Vec<_>>()[..] else {
+        anyhow::bail!("the rebased change is divergent; ship one of its commits explicitly");
+    };
+    let plan = ship_plan(root, new_commit.to_string()).await?;
+    if plan.has_conflicts || !plan.is_on_trunk {
+        anyhow::bail!(
+            "the rebase caused conflicts, so nothing was pushed; resolve them and ship again"
+        );
+    }
+    Ok(new_commit.to_string())
+}
+
 /// Tab label for a change's diff: the start of its description followed by its change id.
 fn diff_label(change: &jj::Change) -> String {
     const MAX_DESCRIPTION_CHARS: usize = 30;
@@ -3601,6 +3795,55 @@ fn diff_label(change: &jj::Change) -> String {
         description.to_string()
     };
     format!("{description} ({})", change.short_change_id())
+}
+
+/// Reads both sides of several files with a single jj process instead of one `jj file show` per
+/// side, since process startup dominates. Diffing against the first parent (rather than jj's
+/// merged parents) matches how a change's files are shown. Files that can't be rebuilt from the
+/// diff are left out, and an error yields an empty map, so callers fall back to [`file_content`].
+async fn fetch_diff_sides(
+    root: &Path,
+    parent: Option<&str>,
+    commit_id: &str,
+    files: &[FileChange],
+) -> std::collections::HashMap<String, jj::FileSides> {
+    let mut args = strings(&[
+        "--ignore-working-copy",
+        "diff",
+        "--git",
+        "--context",
+        jj::FULL_CONTEXT_LINES,
+        "--from",
+        parent.unwrap_or("root()"),
+        "--to",
+        commit_id,
+    ]);
+    // Limiting the diff to the listed files keeps merges from diffing everything they brought in
+    // from other parents, but very long lists would exceed the command-line length limit.
+    const MAX_FILESET_ARGUMENT_BYTES: usize = 16 * 1024;
+    let mut patterns = Vec::new();
+    for file in files {
+        patterns.push(jj::file_pattern(&file.path));
+        if file.source_path != file.path {
+            patterns.push(jj::file_pattern(&file.source_path));
+        }
+    }
+    if patterns
+        .iter()
+        .map(|pattern| pattern.len() + 1)
+        .sum::<usize>()
+        <= MAX_FILESET_ARGUMENT_BYTES
+    {
+        args.push("--".to_string());
+        args.extend(patterns);
+    }
+    match run_jj(root.to_path_buf(), args).await {
+        Ok(output) => jj::parse_full_git_diff(&output.stdout),
+        Err(error) => {
+            log::warn!("falling back to reading files one by one: {error:#}");
+            Default::default()
+        }
+    }
 }
 
 async fn file_content(root: &Path, commit_id: &str, path: &str) -> Result<Vec<u8>> {
@@ -3831,6 +4074,123 @@ mod tests {
         let chars = |text: &str| text.chars().collect::<Vec<_>>();
         let (previous, next) = (chars(previous), chars(next));
         gutter_segments(&chars(row), Some(&previous), Some(&next))
+    }
+
+    #[gpui::test]
+    async fn ignored_and_vcs_paths_do_not_affect_the_working_copy(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/repo"),
+            serde_json::json!({
+                ".git": {},
+                ".gitignore": "target/\n",
+                "src": { "main.rs": "" },
+                "target": { "debug": { "app.exe": "" } },
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [util::path!("/repo").as_ref()], cx).await;
+        cx.run_until_parked();
+        let worktree = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().expect("worktree")
+        });
+        let affects = |paths: &[&str]| {
+            worktree.read_with(cx, |worktree, _| {
+                let paths = paths
+                    .iter()
+                    .map(|path| RelPath::from_unix_str(path).expect("relative path"))
+                    .collect::<Vec<_>>();
+                changes_affect_working_copy(worktree, paths.into_iter())
+            })
+        };
+        assert!(affects(&["src/main.rs"]));
+        assert!(affects(&["target/debug/app.exe", "src/new.rs"]));
+        assert!(!affects(&[
+            "target/debug/app.exe",
+            "target/debug/deps/x.rlib"
+        ]));
+        assert!(!affects(&[".jj/working_copy/checkout", ".git/index"]));
+    }
+
+    /// Exercises the shipping checks against the installed `jj`. Skipped when `jj` is not
+    /// installed.
+    #[test]
+    fn shipping_rebases_onto_trunk_and_stops_on_conflicts() {
+        futures::executor::block_on(async {
+            if run_jj(std::env::temp_dir(), strings(&["--version"]))
+                .await
+                .is_err()
+            {
+                eprintln!("jj is not installed; skipping");
+                return;
+            }
+            let directory = std::env::temp_dir().join(format!(
+                "zed-jj-ship-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or_default()
+            ));
+            std::fs::create_dir_all(&directory).unwrap();
+            let jj = async |args: &[&str]| {
+                run_jj(directory.clone(), strings(args))
+                    .await
+                    .unwrap_or_else(|error| panic!("jj {args:?} failed: {error:#}"))
+                    .stdout_text()
+            };
+            let commit_of = async |revision: &str| {
+                jj(&["log", "--no-graph", "-r", revision, "-T", "commit_id"]).await
+            };
+            jj(&["git", "init"]).await;
+            for config in [
+                "user.name=Test User",
+                "user.email=test@example.com",
+                r#"revset-aliases."trunk()"=main"#,
+            ] {
+                let (key, value) = config.split_once('=').unwrap();
+                jj(&["config", "set", "--repo", key, value.trim_matches('"')]).await;
+            }
+            std::fs::write(directory.join("a.txt"), "base\n").unwrap();
+            jj(&["commit", "--message=base"]).await;
+            let base = commit_of("@-").await;
+            jj(&["new", &base, "--message=on trunk"]).await;
+            std::fs::write(directory.join("a.txt"), "trunk\n").unwrap();
+            jj(&["bookmark", "create", "main", "-r", "@"]).await;
+
+            jj(&["new", &base, "--message=feature"]).await;
+            std::fs::write(directory.join("b.txt"), "feature\n").unwrap();
+            let feature = commit_of("@").await;
+            let plan = ship_plan(directory.clone(), feature.clone()).await.unwrap();
+            assert_eq!(
+                (plan.change_count, plan.has_conflicts, plan.is_on_trunk),
+                (1, false, false)
+            );
+            let feature_change = jj(&["log", "--no-graph", "-r", "@", "-T", "change_id"]).await;
+            let rebased = rebase_onto_trunk(directory.clone(), feature, feature_change)
+                .await
+                .unwrap();
+            let plan = ship_plan(directory.clone(), rebased).await.unwrap();
+            assert_eq!(
+                (plan.change_count, plan.has_conflicts, plan.is_on_trunk),
+                (1, false, true)
+            );
+
+            jj(&["new", &base, "--message=conflicting"]).await;
+            std::fs::write(directory.join("a.txt"), "conflicting\n").unwrap();
+            let conflicting = commit_of("@").await;
+            let conflicting_change = jj(&["log", "--no-graph", "-r", "@", "-T", "change_id"]).await;
+            let error = rebase_onto_trunk(directory.clone(), conflicting, conflicting_change)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("conflicts"), "{error:#}");
+
+            std::fs::remove_dir_all(&directory).ok();
+        });
     }
 
     #[test]
