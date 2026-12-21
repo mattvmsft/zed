@@ -29,6 +29,7 @@ use project::{
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
 use serde::{Deserialize, Serialize};
+use settings::SettingsStore;
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -4174,6 +4175,10 @@ impl Panel for JjPanel {
     fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
         self.position = position;
         self.serialize(cx);
+        // Docks move a panel when the settings store changes and the panel reports a new
+        // position. This panel keeps its position in its own serialized state rather than in
+        // settings, so it signals the store directly.
+        cx.update_global::<SettingsStore, _>(|_, _| {});
     }
 
     fn default_size(&self, _: &Window, _: &App) -> Pixels {
@@ -4336,6 +4341,55 @@ mod tests {
 
             std::fs::remove_dir_all(&directory).ok();
         });
+    }
+
+    #[gpui::test]
+    async fn moving_the_panel_changes_its_dock(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(util::path!("/repo"), serde_json::json!({ "a.txt": "" }))
+            .await;
+        let project = Project::test(fs, [util::path!("/repo").as_ref()], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = JjPanel::new(workspace, None, window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        let dock_of_panel = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                [
+                    workspace.left_dock(),
+                    workspace.bottom_dock(),
+                    workspace.right_dock(),
+                ]
+                .into_iter()
+                .find(|dock| dock.read(cx).panel_index_for_type::<JjPanel>().is_some())
+                .map(|dock| dock.read(cx).position())
+            })
+        };
+        let initial = dock_of_panel(cx);
+        assert!(initial.is_some());
+
+        for position in [
+            DockPosition::Right,
+            DockPosition::Bottom,
+            DockPosition::Left,
+        ] {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.set_position(position, window, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(dock_of_panel(cx), Some(position));
+        }
     }
 
     #[test]

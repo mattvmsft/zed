@@ -9364,6 +9364,8 @@ dependencies = [
  "settings",
  "similar",
  "task",
+ "theme",
+ "theme_settings",
  "ui",
  "util",
  "workspace",
