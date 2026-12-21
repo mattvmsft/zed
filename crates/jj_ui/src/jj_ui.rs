@@ -7,6 +7,7 @@
 //! the user's configuration, revset aliases and on-disk repository format.
 
 mod jj;
+mod split;
 
 use anyhow::{Context as _, Result};
 use db::kvp::KeyValueStore;
@@ -1397,6 +1398,95 @@ impl JjPanel {
         .detach();
     }
 
+    /// Opens a tab for choosing the lines of a change that move into a new change before it.
+    fn open_split(&mut self, commit_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(root), Some(change)) = (self.root(), self.change(commit_id)) else {
+            return;
+        };
+        let unsupported = if change.parent_commit_ids.len() != 1 {
+            Some("merge changes")
+        } else if change.has_conflict {
+            Some("conflicted changes")
+        } else if change.is_empty {
+            Some("empty changes")
+        } else {
+            None
+        };
+        if let Some(unsupported) = unsupported {
+            self.set_status(
+                format!("Splitting by lines isn't available for {unsupported}. Use Split in Terminal instead."),
+                true,
+                cx,
+            );
+            return;
+        }
+        let change = change.clone();
+        let parent = change.parent_commit_ids.first().cloned();
+        let cached = self.details_cache.get(commit_id).cloned();
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_spawn({
+                    let root = root.clone();
+                    let commit_id = change.commit_id.clone();
+                    let has_conflict = change.has_conflict;
+                    async move {
+                        let details = match cached {
+                            Some(details) => details,
+                            None => {
+                                fetch_details(root.clone(), commit_id.clone(), has_conflict).await?
+                            }
+                        };
+                        let mut sides =
+                            fetch_diff_sides(&root, parent.as_deref(), &commit_id, &details.files)
+                                .await;
+                        let mut files = Vec::with_capacity(details.files.len());
+                        for file in details.files {
+                            let (old, new) = match sides.remove(&jj::git_diff_header(&file)) {
+                                Some(sides) => (sides.old, sides.new),
+                                None => {
+                                    let old = match (&parent, file.status) {
+                                        (Some(parent), status) if status != FileStatus::Added => {
+                                            file_content(&root, parent, &file.source_path).await?
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    let new = if file.status == FileStatus::Removed {
+                                        Vec::new()
+                                    } else {
+                                        file_content(&root, &commit_id, &file.path).await?
+                                    };
+                                    (old, new)
+                                }
+                            };
+                            files.push(split::SplitFile::new(file, old, new));
+                        }
+                        anyhow::Ok((details.description, files))
+                    }
+                })
+                .await;
+            let result = loaded.and_then(|(description, files)| {
+                cx.update(|window, cx| {
+                    split::open(
+                        workspace,
+                        |window, cx| {
+                            split::SplitView::new(root, &change, &description, files, window, cx)
+                        },
+                        window,
+                        cx,
+                    )
+                })?
+            });
+            if let Err(error) = result {
+                this.update(cx, |this, cx| {
+                    this.set_status(format!("Failed to open split: {error:#}"), true, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// Opens every file changed by a change in one scrollable diff, reusing the tab when the same
     /// change is clicked again.
     fn open_change_diff(&mut self, commit_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1728,7 +1818,11 @@ impl JjPanel {
                         })
                     },
                 ))
-                .item(action("Split…", mutable, {
+                .item(action("Split by Lines…", mutable, {
+                    let id = id.clone();
+                    Box::new(move |panel, window, cx| panel.open_split(&id, window, cx))
+                }))
+                .item(action("Split in Terminal…", mutable, {
                     let id = id.clone();
                     Box::new(move |panel, window, cx| {
                         panel.run_in_terminal("jj split", strings(&["split", "-r", &id]), window, cx)

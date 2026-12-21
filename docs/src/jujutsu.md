@@ -44,7 +44,7 @@ Hover over a file to show buttons for **Move to Parent**, **Discard Changes…**
 - **Rebase:** Drag a change onto another change to rebase it together with its descendants onto that change. Hold `Alt` while dropping to move only that change and insert it after the target.
 - **Rebase onto trunk:** Right-click a change and choose **Rebase onto Trunk**.
 - **Squash:** Right-click a change and choose **Squash into Parent**, or choose **Squash Working Copy into This** to fold the working-copy change into it. Both descriptions are kept.
-- **Split:** Right-click a file and choose **Split into New Change** to move that file into its own change. To split by lines, choose **Split…** on a change. It opens jj's interactive split editor in a terminal.
+- **Split:** Right-click a file and choose **Split into New Change** to move that file into its own change. To split by lines, right-click a change and choose **Split by Lines…**. Check the lines, hunks, or files to move into a new change before the selected one, enter its description, and click **Split**. Binary files, renames, and copies move as a whole. The split is a single jj operation, so **Undo** reverts it. Merge and conflicted changes can be split with **Split in Terminal…**, which opens jj's interactive split editor.
 - **Move files between changes:** Drag a file from the file list onto another change, or right-click it and choose **Move to Parent** or **Move to Working Copy**.
 - **Discard a file's changes:** Right-click a file and choose **Discard Changes…**.
 - **Abandon, revert, and duplicate:** Use the context menu. Abandoning asks for confirmation. **Revert** inserts a change that undoes the selected one before the working copy.
@@ -90,5 +90,5 @@ In [Restricted Mode](./worktree-trust.md), the panel does not run `jj` until you
 - Only local projects are supported. The panel is not available in remote development or collaboration projects.
 - The panel shows the first folder of a multi-folder project.
 - Diffs of merge changes compare against the first parent.
-- Line-level splitting and merge tools run in a terminal rather than in the editor.
+- Merge tools, and splitting merge or conflicted changes, run in a terminal rather than in the editor.
 - The panel does not integrate with GitHub pull requests.
