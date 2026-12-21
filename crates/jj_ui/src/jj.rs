@@ -536,7 +536,8 @@ pub fn git_diff_header(file: &FileChange) -> String {
 /// [`FULL_CONTEXT_LINES`], keyed by each file's [`git_diff_header`]. Files whose contents can't be
 /// recovered from the diff (binary files, and renames or mode changes without content changes)
 /// are omitted, so callers must fall back to reading them directly.
-pub fn parse_full_git_diff(output: &[u8]) -> std::collections::HashMap<String, FileSides> {
+#[cfg(test)]
+fn parse_full_git_diff(output: &[u8]) -> std::collections::HashMap<String, FileSides> {
     let mut parser = FullGitDiffParser::default();
     let mut files = std::collections::HashMap::default();
     for line in output.split_inclusive(|&byte| byte == b'\n') {
@@ -550,8 +551,7 @@ pub fn parse_full_git_diff(output: &[u8]) -> std::collections::HashMap<String, F
     files
 }
 
-/// Incremental form of [`parse_full_git_diff`], so a large diff can be consumed file by file
-/// while jj is still producing it instead of holding the whole change in memory.
+/// Parses full-context Git diffs file by file so a large change isn't held entirely in memory.
 #[derive(Default)]
 pub struct FullGitDiffParser {
     section: Option<DiffSection>,
